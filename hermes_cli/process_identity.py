@@ -228,6 +228,23 @@ def spawned_by_this_process(pid: int) -> bool:
     return tag.spawner_create is None or mine is None or abs(tag.spawner_create - mine) < 2.0
 
 
+def spawned_in_this_install(pid: int) -> bool:
+    """True when ``pid`` carries a spawn tag stamped by ANY process of this install (this release's
+    project root): the gateway, a managed worker or a cron worker of the same Hermes.
+
+    A daemon several processes of one install share is started by whichever drove it first; the last
+    of them to close stops it, whoever spawned it. Another install (another release, a desktop app, a
+    user's own CLI) has another install id and is never ours. Fails closed like
+    :func:`spawned_by_this_process`."""
+    import psutil
+
+    try:
+        tag = parse_spawn_tag(psutil.Process(int(pid)).environ().get(SPAWN_ENV_VAR))
+    except (psutil.Error, OSError):
+        return False
+    return tag is not None and tag.install == install_id()
+
+
 # Layer 2 — spawn ledger
 
 
