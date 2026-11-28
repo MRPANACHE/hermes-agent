@@ -20,7 +20,8 @@ from websockets.exceptions import InvalidStatus
 async def test_authenticated_token_can_create_without_identityless_permissions(tmp_path):
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
-    from gateway.run_runtime import initialize_gateway_runtime, start_gateway_runtime_api, publish_gateway_runtime_ready
+    from gateway.run_runtime import initialize_gateway_runtime, publish_gateway_runtime_ready
+    from gateway.run_runtime_listener import start_gateway_runtime_api
     from gateway.runtime_ownership import process_ownership
     from gateway.session_controls import AuthorityConnection
     from hermes_constants import get_hermes_home
@@ -111,7 +112,9 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
         }))
         root = Path(__file__).resolve().parents[2]
         token = secrets.token_urlsafe(32)
-        env = {key: os.environ[key] for key in ('PATH', 'LANG', 'TZ') if key in os.environ}
+        # Preserve suite isolation when replacing the child's environment and home.
+        env = {key: os.environ[key] for key in ('PATH', 'LANG', 'TZ', 'HERMES_DISABLE_LAZY_INSTALLS',
+                                                'HERMES_TEST_ISOLATION') if key in os.environ}
         env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                    PYTHONPATH=str(root), PYTHONUNBUFFERED='1', HERMES_DASHBOARD_SESSION_TOKEN=token)
         if layout == 'long-temp':
