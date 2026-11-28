@@ -68,8 +68,11 @@ def main():
             scripts = home / 'scripts'
             scripts.mkdir(exist_ok=True)
             (scripts / 'worker-probe.py').write_text("print('SCRIPT_ONLY_RESULT')\n")
+            # This is a worker persistence test, not a PM provisioning test. The isolated
+            # home has no install record; use the already running fixture interpreter.
             script_result = run_job({'id': 'script-probe', 'name': 'script-probe', 'no_agent': True,
-                                     'script': 'worker-probe.py', 'prompt': '', 'deliver': 'local'})
+                                     'script': 'worker-probe.py', 'prompt': '', 'deliver': 'local',
+                                     'interpreter': sys.executable})
             refusals['script_result'] = script_result
         result = agent.run_conversation('WORKER_INFERENCE')
         context = store.get_session(command['session_id'])
