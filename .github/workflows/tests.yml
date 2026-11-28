@@ -39,13 +39,14 @@ jobs:
   test:
     # Standard public runners use CPU-derived parallelism, not the upstream
     # 32-core override. Native checkout-only slices preserve exact-once coverage.
-    name: Run tests (${{ matrix.slice }}/8)
+    name: Run tests (${{ matrix.slice }}/12)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3, 4, 5, 6, 7, 8]
+        # Eight slices hit the existing 30-minute job cap on standard runners.
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -111,7 +112,7 @@ jobs:
         # set is identical to the list the removed matrix job used to pass in.
         run: just test-all
         env:
-          HERMES_TEST_SLICE: ${{ matrix.slice }}/8
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/12
           # Neem de upstream-forkserver over, niet diens 32-core workerlimiet.
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_FILE_TIMEOUT: 600
