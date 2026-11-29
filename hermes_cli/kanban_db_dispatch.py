@@ -2344,13 +2344,8 @@ def _tick_spawn_budget(
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
-    return conn.execute(
-        "SELECT id, assignee FROM tasks "
-        f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "AND NOT EXISTS (SELECT 1 FROM task_events e "
-        "WHERE e.task_id = tasks.id AND e.kind = 'superseded') "
-        "ORDER BY priority DESC, created_at ASC"
-    ).fetchall()
+    from hermes_cli.kanban_db_graph import dispatch_lane_rows
+    return dispatch_lane_rows(conn, status)
 
 
 def _any_spawnable_review(

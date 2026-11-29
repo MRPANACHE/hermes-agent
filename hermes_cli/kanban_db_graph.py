@@ -33,6 +33,17 @@ def is_task_superseded(conn: sqlite3.Connection, task_id: str) -> bool:
     ).fetchone() is not None
 
 
+def dispatch_lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
+    """Return unclaimed, non-superseded tasks in dispatch order."""
+    return conn.execute(
+        "SELECT id, assignee FROM tasks "
+        "WHERE status = ? AND claim_lock IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM task_events e "
+        "WHERE e.task_id = tasks.id AND e.kind = 'superseded') "
+        "ORDER BY priority DESC, created_at ASC", (status,),
+    ).fetchall()
+
+
 def supersede_task(conn: sqlite3.Connection, task_id: str, successor_id: str) -> bool:
     """Record a replacement without changing task status, links, or successor state."""
     from hermes_cli.kanban_db import write_txn
