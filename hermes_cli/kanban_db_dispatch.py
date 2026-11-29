@@ -1862,7 +1862,9 @@ def dispatch_profile_allowlist_summary() -> str:
 def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     rows = conn.execute(
         "SELECT DISTINCT assignee FROM tasks "
-        "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
+        "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM task_events e "
+        "WHERE e.task_id = tasks.id AND e.kind = 'superseded')",
         (status,),
     ).fetchall()
     if not rows:
@@ -2345,6 +2347,8 @@ def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT id, assignee FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM task_events e "
+        "WHERE e.task_id = tasks.id AND e.kind = 'superseded') "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
 

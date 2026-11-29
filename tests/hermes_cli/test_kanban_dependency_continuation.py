@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_dispatch as dispatch
 from hermes_cli import kanban_db_graph as graph
 from hermes_cli.kanban import kanban_command
 from hermes_cli.kanban_parser import build_parser
@@ -289,6 +290,28 @@ class DependencyContinuation(unittest.TestCase):
         self.conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (obsolete,))
         self.conn.commit()
         self.assertIsNone(kb.claim_task(self.conn, obsolete))
+
+    def test_superseded_review_does_not_reserve_valid_ready_slot(self):
+        ready = kb.create_task(self.conn, title="valid ready", assignee="builder")
+        review = kb.create_task(self.conn, title="replaced review", assignee="reviewer")
+        successor = kb.create_task(self.conn, title="replacement on hold", assignee="owner")
+        self.assertTrue(kb.block_task(self.conn, successor, reason="hold", kind="needs_input"))
+        self.conn.execute("UPDATE tasks SET status='review' WHERE id=?", (review,))
+        self.conn.commit()
+        graph.supersede_task(self.conn, review, successor)
+
+        with patch.object(dispatch, "_profile_exists_fn", return_value=lambda _: True), \
+             patch.object(dispatch, "_memory_pressure_level", return_value="normal"), \
+             patch("hermes_cli.config.load_config", return_value={"kanban": {"review_dispatch": True}}):
+            self.assertFalse(dispatch.has_spawnable_review(self.conn))
+            result = dispatch.dispatch_once(self.conn, spawn_fn=lambda *a, **k: 42, max_in_progress=1)
+
+        self.assertEqual([task_id for task_id, *_ in result.spawned], [ready])
+        self.assertEqual(self.task_status(review), "review")
+        self.assertEqual(self.task_status(successor), "blocked")
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id=?", (review,),
+        ).fetchone()[0], 0)
 
 
 if __name__ == "__main__":
