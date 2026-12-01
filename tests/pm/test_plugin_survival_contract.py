@@ -468,6 +468,46 @@ def test_plugin_our_version_rejects_sits_out_without_being_disabled(admission_en
     assert "needs-newer" in (workspace / "pyproject.toml").read_text()
 
 
+def test_admission_preserves_inherited_plugins_that_cannot_load(tmp_path, monkeypatch):
+    from hermes_cli import plugins_manifest
+    from pm.publication import PluginSelection, StagedPlugin
+    from pm.store import tree_digest
+
+    home = tmp_path / "home"
+    sibling = home / "profiles" / "work"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: "1.0.0")
+    _write_enabled(home, ["old-incompatible", "fits"])
+    _write_enabled(sibling, ["sibling-incompatible"])
+    for parent, name in ((home, "old-incompatible"), (sibling, "sibling-incompatible"),
+                         (home, "blocked-new"), (home, "fits"), (home, "plain-new")):
+        plugin = parent / "plugins" / name
+        plugin.mkdir(parents=True)
+        requirement = "requires_hermes: '>=999'\n" if name.endswith("incompatible") or name == "blocked-new" else ""
+        (plugin / "plugin.yaml").write_text(f"name: {name}\n{requirement}")
+        (plugin / "pyproject.toml").write_text(f'[project]\nname="{name}"\nversion="1"\n')
+    assert sibling / "plugins" / "sibling-incompatible" in ws.enabled_plugin_dirs()
+    configs = {p: p.read_bytes() for p in (home / "config.yaml", sibling / "config.yaml")}
+    wanted = {"home": str(home), "enabled": ["old-incompatible", "fits", "plain-new"], "disabled": []}
+    selection = PluginSelection(wanted)
+    assert {p.name for p in selection.members} == {"fits", "plain-new"}
+    assert set(yaml.safe_load(selection.proposed)["plugins"]["enabled"]) == set(wanted["enabled"])
+    with pytest.raises(ValueError, match="Plugin 'blocked-new' requires hermes"):
+        PluginSelection({**wanted, "enabled": [*wanted["enabled"], "blocked-new"]})
+
+    target = home / "plugins" / "fits"
+    staged = tmp_path / "staged"
+    shutil.copytree(target, staged)
+    request = {"target": str(target), "staged": str(staged), "target_digest": tree_digest(target),
+               "old_metadata": {}, "new_metadata": {"fits": {"revision": "new"}}}
+    assert StagedPlugin(request).members == {target: staged}
+    (staged / "plugin.yaml").write_text("name: fits\nrequires_hermes: '>=999'\n")
+    with pytest.raises(ValueError, match="requires hermes"):
+        StagedPlugin(request)
+    assert all(p.read_bytes() == original for p, original in configs.items())
+
+
 @pytest.mark.skipif(not _uv_available(), reason="uv not on PATH")
 def test_update_sync_retries_a_fetch_failure_once_before_disabling(admission_env, monkeypatch):
     """Build evidence disables a plugin at once. A fetch failure could be the moment, so it

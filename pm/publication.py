@@ -34,12 +34,12 @@ def _metadata_records(data: bytes | None) -> dict:
 
 def candidate_members(extra_dirs=(), **selection):
     selected = enabled_plugin_dirs(**selection)
-    for source in selected:
-        validate_manifest(source)
-    members = [source for source in selected if _is_member_candidate(source)]
+    inherited = {source.resolve() for source in (enabled_plugin_dirs() if selection else selected)}
+    members = [source for source in selected
+               if _admitted(source, inherited=source.resolve() in inherited) and _is_member_candidate(source)]
     for directory in extra_dirs:
         directory = Path(directory)
-        if directory not in members and _is_member_candidate(directory):
+        if directory not in members and _admitted(directory, inherited=False) and _is_member_candidate(directory):
             members.append(directory)
     return members
 
@@ -57,6 +57,20 @@ def validate_manifest(source: Path) -> dict:
     if reason:
         raise ValueError(reason)
     return manifest
+
+
+def _admitted(source: Path, *, inherited: bool) -> bool:
+    # Keep the saved choice; this runtime cannot load it and does not build it.
+    # A newly selected or staged plugin still has to pass full admission.
+    if inherited:
+        from hermes_cli.plugins_manifest import running_hermes_version, version_satisfies
+        from pm.plugin_declarations import read_python_declaration
+
+        spec = read_python_declaration(source).manifest.get("requires_hermes")
+        if spec and not version_satisfies(spec, running_hermes_version()):
+            return False
+    validate_manifest(source)
+    return True
 
 
 class PluginSelection:
@@ -134,10 +148,10 @@ class StagedPlugin:
         self.active = self.target.resolve() in sources
         self.members = {}
         if self.active:
-            sources[self.target.resolve()] = self.staged
-            for source in sources.values():
-                validate_manifest(source)
-            self.members = {identity: source for identity, source in sources.items() if _is_member_candidate(source)}
+            target = self.target.resolve()
+            sources[target] = self.staged
+            self.members = {identity: source for identity, source in sources.items()
+                            if _admitted(source, inherited=identity != target) and _is_member_candidate(source)}
 
     def publish(self, project: Path) -> None:
         import os
