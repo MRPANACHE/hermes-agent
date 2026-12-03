@@ -211,7 +211,7 @@ class GatewayKanbanWatchersMixin:
         """Resolve config, kanban_db and the singleton lock; None when the dispatcher must not run.
 
         Config is read once at boot (restart to apply), except the auto-decompose
-        toggle which is re-read every tick. The env var is an escape hatch to
+        toggle and the concurrency caps, which are re-read every tick. The env var is an escape hatch to
         disable without editing YAML.
         """
         try:
@@ -301,6 +301,7 @@ class GatewayKanbanWatchersMixin:
                 try:
                     # Re-read the auto-decompose toggle live so disabling it
                     # takes effect on the next tick, not on restart.
+                    await _to_thread_process_service(dispatcher.refresh_caps, _load_config)
                     if admit_new:
                         _ad_enabled, _ad_per_tick = _resolve_auto_decompose_settings(_load_config)
                         # See #49638.
