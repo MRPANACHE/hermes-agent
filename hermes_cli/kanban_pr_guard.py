@@ -36,7 +36,7 @@ def snapshot(conn, task_id):
 def pr_comments(conn, task_id, now):
     """Recent PR sources plus a pending episode; age never proves terminal state."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_dispatch import _RESPAWN_GUARD_PR_WINDOW, _rows_since
+    from hermes_cli.kanban_db_respawn_guard import _RESPAWN_GUARD_PR_WINDOW, _rows_since
     rows = list(_rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                             cols=", body, author, id", unreadable=now))
     last = conn.execute(
@@ -71,7 +71,7 @@ def pr_sources(conn, task_id):
     an open/unknown own PR. Routine comments cannot erase that native binding.
     """
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_dispatch import _RESPAWN_GUARD_PR_URL_RE
+    from hermes_cli.kanban_db_respawn_guard import _RESPAWN_GUARD_PR_URL_RE
     deliveries = {}
     for r in conn.execute(
         "SELECT p.id AS parent_task_id,r.id AS parent_run_id,p.assignee,"
