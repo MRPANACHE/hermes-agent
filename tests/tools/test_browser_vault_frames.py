@@ -135,7 +135,7 @@ def _run(fn, browser, store):
     with patch("agent.vault_store.get_vault_store", return_value=store), \
          patch.object(browser_vault_tool, "_ensure_supervisor", return_value=browser), \
          patch.object(browser_vault_tool, "_bot_desktop_browser_session", return_value=False), \
-         patch("tools.browser_supervisor.SUPERVISOR_REGISTRY") as reg:
+         patch("browser.supervisor.SUPERVISOR_REGISTRY") as reg:
         reg.get.return_value = browser
         raw = fn()
     assert PASSWORD not in raw
@@ -278,8 +278,8 @@ class TestFillInCrossOriginFrame:
 
     def test_human_takeover_at_the_write_refuses_in_frame_too(self, store):
         """The Bot Desktop lease re-admit at the write applies to frame writes as well."""
+        from bots.desktop import lease as bd_lease
         from tools import browser_vault_tool
-        from tools.bot_desktop import lease as bd_lease
 
         meta = _add_login(store)
         browser = FakeBrowser(TOP, frames={"S-login": (LOGIN, PASSWORD_CONTROLS)})
@@ -291,7 +291,7 @@ class TestFillInCrossOriginFrame:
              patch.object(browser_vault_tool, "_ensure_supervisor", return_value=browser), \
              patch.object(browser_vault_tool, "_bot_desktop_browser_session", return_value=True), \
              patch.object(bd_lease, "assert_agent_may_act", side_effect=human_has_it), \
-             patch("tools.browser_supervisor.SUPERVISOR_REGISTRY") as reg:
+             patch("browser.supervisor.SUPERVISOR_REGISTRY") as reg:
             reg.get.return_value = browser
             out = json.loads(browser_vault_tool.browser_vault_fill(meta.id))
         assert out["success"] is False and out["error_type"] == "human_has_control"
@@ -450,7 +450,7 @@ class TestEnterCodeOrigin:
 # ---------------------------------------------------------------------------
 
 def _supervisor(cdp_fn, page_sid="PAGE"):
-    from tools.browser_supervisor import CDPSupervisor
+    from browser.supervisor import CDPSupervisor
 
     sup = CDPSupervisor("fixture", "ws://example.invalid")
     sup._active = True
@@ -470,7 +470,7 @@ def _stop(sup):
 
 
 def _oopif(frame_id, sid, parent_sid, url=""):
-    from tools.browser_supervisor_frames import FrameInfo
+    from browser.supervisor_frames import FrameInfo
 
     return FrameInfo(frame_id=frame_id, url=url, origin="", parent_frame_id="TOPFRAME", is_oopif=True,
                      cdp_session_id=sid, parent_session_id=parent_sid)
@@ -552,7 +552,7 @@ class TestSupervisorFrameSelection:
         assert len(out["frames"]) == 2
 
     def test_other_tab_is_attached_and_focused_when_the_focused_tab_has_no_match(self):
-        from tools.browser_supervisor_frames import FrameInfo
+        from browser.supervisor_frames import FrameInfo
 
         sup = None
 
@@ -575,7 +575,7 @@ class TestSupervisorFrameSelection:
         assert not any(m == "Target.attachToTarget" and p.get("targetId") == "T3" for m, _, p in cdp.calls)
 
     def test_focused_tab_is_not_reattached_and_ambiguous_tabs_are_released(self):
-        from tools.browser_supervisor_frames import FrameInfo
+        from browser.supervisor_frames import FrameInfo
 
         sup = None
 
@@ -675,7 +675,7 @@ class TestSupervisorFrameSelection:
         assert evals == [("S1", None), ("PAGE", 101), ("PAGE", None)]  # the unknown session never reached the wire
 
     def test_target_attached_records_the_parent_session(self):
-        from tools.browser_supervisor import CDPSupervisor
+        from browser.supervisor import CDPSupervisor
 
         sup = _supervisor(_FakeCDP({}))
 
