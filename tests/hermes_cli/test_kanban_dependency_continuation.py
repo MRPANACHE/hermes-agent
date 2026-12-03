@@ -133,6 +133,7 @@ class DependencyContinuation(unittest.TestCase):
     def test_auth_and_cooldown_still_precede_continuation(self):
         tid, _, run = self.resolved()
         self.conn.execute("UPDATE tasks SET last_failure_error='authentication failed' WHERE id=?", (tid,))
+        self.conn.execute("UPDATE task_runs SET outcome='spawn_failed', error='authentication failed' WHERE id=?", (run,))
         self.conn.commit()
         self.assertEqual(kb.check_respawn_guard(self.conn, tid), "blocker_auth")
         self.conn.execute("UPDATE task_runs SET outcome='rate_limited',ended_at=? WHERE id=?", (int(kb.time.time()), run))
