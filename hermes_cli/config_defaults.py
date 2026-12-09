@@ -3168,7 +3168,6 @@ OPTIONAL_ENV_VARS = {
     "HERMES_PREFILL_MESSAGES_FILE": _setting(
         "Path to JSON file with ephemeral prefill messages for few-shot priming",
         "Prefill messages file path", None),
-    "HERMES_EPHEMERAL_SYSTEM_PROMPT": _setting(
-        "Ephemeral system prompt injected at API-call time (never persisted to sessions)",
-        "Ephemeral system prompt", None),
+    "HERMES_EPHEMERAL_SYSTEM_PROMPT": _setting("Ephemeral system prompt injected at API-call time (never persisted to sessions)", "Ephemeral system prompt", None),
+    "HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE": _setting("Absolute path of a UTF-8 file holding the ephemeral system prompt; wins over the env var and config, unusable file is fatal", "Ephemeral system prompt file path", None),
 }

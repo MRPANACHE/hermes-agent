@@ -91,8 +91,13 @@ class GatewayConfigLoadersMixin:
 
     @staticmethod
     def _load_ephemeral_system_prompt() -> str:
-        """HERMES_EPHEMERAL_SYSTEM_PROMPT env first, then ``display.personality`` / ``agent.system_prompt``."""
+        """``HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE`` (raises when unusable), then the
+        ``HERMES_EPHEMERAL_SYSTEM_PROMPT`` env, then ``display.personality`` / ``agent.system_prompt``."""
         from gateway.run import _load_gateway_config
+        from hermes_cli.personality import load_ephemeral_prompt_file
+        from_file = load_ephemeral_prompt_file()
+        if from_file:
+            return from_file.text
         prompt = os.getenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "")
         if prompt:
             return prompt
