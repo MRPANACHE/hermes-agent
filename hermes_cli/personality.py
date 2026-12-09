@@ -140,19 +140,22 @@ class EphemeralPromptFile(NamedTuple):
 
 
 def load_ephemeral_prompt_file() -> Optional[EphemeralPromptFile]:
-    """The ephemeral prompt from ``HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE``; None when that variable is unset/empty.
+    """The ephemeral prompt from ``HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE``; None only when that variable is
+    absent from the environment.
 
-    The content is used byte for byte (UTF-8, no stripping). When the variable is set the file is
-    the only source: a missing, unreadable, non-UTF-8 or blank file raises
+    The content is used byte for byte (UTF-8, no stripping). When the variable is present the file is
+    the only source: an empty or blank value, a missing, unreadable, non-UTF-8 or blank file raises
     :class:`EphemeralPromptFileError` instead of falling back to the env var or config, so a
     caller that asked for a specific prompt never runs with a different one.
     """
-    path = os.environ.get(EPHEMERAL_PROMPT_FILE_ENV, "")
-    if not path:
+    path = os.environ.get(EPHEMERAL_PROMPT_FILE_ENV)
+    if path is None:
         return None
     problem = ""
     raw = b""
-    if not os.path.isabs(path):
+    if not path.strip():
+        problem = "the variable is set but names no file"
+    elif not os.path.isabs(path):
         problem = "the path must be absolute"
     else:
         try:

@@ -45,11 +45,30 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", raising=False)
 
 
-@pytest.mark.parametrize("value", [None, ""])
-def test_unset_or_empty_variable_means_no_file(monkeypatch, value):
-    if value is not None:
-        monkeypatch.setenv(EPHEMERAL_PROMPT_FILE_ENV, value)
+def test_only_an_absent_variable_means_no_file():
     assert load_ephemeral_prompt_file() is None
+
+
+@pytest.mark.parametrize("value", ["", " ", "\t\n"])
+def test_set_but_blank_variable_fails_closed(monkeypatch, value):
+    """A variable that is present but names no file is an error, never "feature off"."""
+    monkeypatch.setenv(EPHEMERAL_PROMPT_FILE_ENV, value)
+    monkeypatch.setenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "from env")
+    with pytest.raises(EphemeralPromptFileError) as exc:
+        _init_prompt(monkeypatch, {"agent": {"system_prompt": "from config"}})
+    assert str(exc.value).startswith(f"{EPHEMERAL_PROMPT_FILE_ENV}={value}: ")
+    assert "set but names no file" in str(exc.value)
+
+
+def test_cli_start_exits_2_on_set_but_empty_variable(monkeypatch, capsys):
+    monkeypatch.setenv(EPHEMERAL_PROMPT_FILE_ENV, "")
+    with pytest.raises(SystemExit) as exc:
+        cli._build_cli_from_args(None, ["terminal"], None, None, None, None, None, None, False, False,
+                                 None, False, False, False, None)
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err.startswith(f"Error: {EPHEMERAL_PROMPT_FILE_ENV}=: ")
+    assert captured.out == ""
 
 
 def test_unset_keeps_env_var_then_config_behaviour(monkeypatch):

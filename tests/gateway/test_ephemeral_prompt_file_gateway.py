@@ -52,3 +52,11 @@ def test_unusable_file_raises_without_fallback(runner, tmp_path, monkeypatch, co
     monkeypatch.setenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "FROM-ENV")
     with pytest.raises(EphemeralPromptFileError, match=EPHEMERAL_PROMPT_FILE_ENV):
         _prompt(runner)
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_set_but_blank_variable_raises_without_fallback(runner, monkeypatch, value):
+    monkeypatch.setenv(EPHEMERAL_PROMPT_FILE_ENV, value)
+    monkeypatch.setenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "FROM-ENV")
+    with pytest.raises(EphemeralPromptFileError, match=EPHEMERAL_PROMPT_FILE_ENV):
+        _prompt(runner)

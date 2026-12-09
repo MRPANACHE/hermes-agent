@@ -7,7 +7,10 @@ configured real provider (openrouter 402 / "No available channel for model defau
 worker argv must carry ``--provider`` and the child must hand it to ``HermesCLI``.
 """
 
+import types
 from types import SimpleNamespace
+
+import pytest
 
 from tui_gateway import server
 
@@ -112,3 +115,29 @@ def test_slash_worker_child_forwards_provider_to_hermes_cli(monkeypatch):
 
     assert built.get("provider") == "moa"
     assert built.get("model") == "m"
+
+
+@pytest.mark.parametrize("value", ["/nonexistent/brief.txt", ""])
+def test_slash_worker_exits_2_on_unusable_ephemeral_prompt_file(monkeypatch, capsys, value):
+    """An unusable HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE ends the worker like the CLI does: the error
+    line on the real stderr (not the captured one) and exit code 2, not a traceback with exit 1."""
+    import sys as _sys
+
+    from hermes_cli import personality
+    import tui_gateway.slash_worker as sw
+
+    class _RealLoaderCLI:
+        def __init__(self, **kwargs):
+            personality.load_ephemeral_prompt_file()  # what CLIInitMixin does at construction
+
+    monkeypatch.setenv(personality.EPHEMERAL_PROMPT_FILE_ENV, value)
+    monkeypatch.setitem(_sys.modules, "cli", types.SimpleNamespace(HermesCLI=_RealLoaderCLI))
+    monkeypatch.setattr(sw, "_start_parent_death_watchdog", lambda *a: None)
+    monkeypatch.setattr(sw, "_prepare_slash_worker_runtime", lambda: None)
+    monkeypatch.setattr(_sys, "argv", ["slash_worker", "--session-key", "s"])
+
+    with pytest.raises(SystemExit) as exc:
+        sw.main()
+
+    assert exc.value.code == 2
+    assert capsys.readouterr().err.startswith(f"Error: {personality.EPHEMERAL_PROMPT_FILE_ENV}={value}: ")
