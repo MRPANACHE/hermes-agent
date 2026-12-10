@@ -249,10 +249,16 @@ class CLIInitMixin:
     def _init_prompt_and_reasoning(self, reasoning):
         """Ephemeral system prompt/prefill, reasoning + service tier, OpenRouter routing knobs, fallback chain."""
         from cli import CLI_CONFIG, _load_prefill_messages, _parse_reasoning_config, _parse_service_tier_config, _resolve_prefill_messages_file
-        # Env var wins, then hermes_cli.personality (single owner of overlay resolution).
-        from hermes_cli.personality import available_personalities, resolve_ephemeral_system_prompt
+        # Prompt file wins, then the env var, then hermes_cli.personality (single owner of overlay resolution).
+        from hermes_cli.personality import available_personalities, load_ephemeral_prompt_file, resolve_ephemeral_system_prompt
 
-        self.system_prompt = os.getenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "") or resolve_ephemeral_system_prompt(CLI_CONFIG)
+        from_file = load_ephemeral_prompt_file()  # raises EphemeralPromptFileError (fail closed, no fallback)
+        # Hash of the file prompt for the single-query stderr receipt; None when the file was not used.
+        self.ephemeral_prompt_file_sha256 = from_file.sha256 if from_file else None
+        self.system_prompt = (
+            from_file.text if from_file
+            else os.getenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "") or resolve_ephemeral_system_prompt(CLI_CONFIG)
+        )
         self.personalities = available_personalities(CLI_CONFIG)
 
         self.prefill_messages = _load_prefill_messages(_resolve_prefill_messages_file(CLI_CONFIG))

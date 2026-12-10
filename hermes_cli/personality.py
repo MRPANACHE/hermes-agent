@@ -9,8 +9,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 #: Names that mean "no personality overlay".
 NEUTRAL_PERSONALITY_NAMES = frozenset({"", "none", "default", "neutral"})
@@ -122,6 +123,57 @@ def resolve_ephemeral_system_prompt(cfg: Optional[dict[str, Any]]) -> str:
     if name:
         return render_personality_prompt(available_personalities(cfg)[name])
     return prompt_text(_get(cfg, "agent", "system_prompt", default=""))
+
+
+#: Absolute path of a file holding the ephemeral system prompt. A single execve string is capped
+#: (~128 KiB on Linux), which an env-var prompt can outgrow; the file has no such cap.
+EPHEMERAL_PROMPT_FILE_ENV = "HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE"
+
+
+class EphemeralPromptFileError(RuntimeError):
+    """``HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE`` is set but cannot supply a prompt."""
+
+
+class EphemeralPromptFile(NamedTuple):
+    text: str
+    sha256: str  # hex SHA-256 of the file's bytes as read
+
+
+def load_ephemeral_prompt_file() -> Optional[EphemeralPromptFile]:
+    """The ephemeral prompt from ``HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE``; None only when that variable is
+    absent from the environment.
+
+    The content is used byte for byte (UTF-8, no stripping). When the variable is present the file is
+    the only source: an empty or blank value, a missing, unreadable, non-UTF-8 or blank file raises
+    :class:`EphemeralPromptFileError` instead of falling back to the env var or config, so a
+    caller that asked for a specific prompt never runs with a different one.
+    """
+    path = os.environ.get(EPHEMERAL_PROMPT_FILE_ENV)
+    if path is None:
+        return None
+    problem = ""
+    raw = b""
+    if not path.strip():
+        problem = "the variable is set but names no file"
+    elif not os.path.isabs(path):
+        problem = "the path must be absolute"
+    else:
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            problem = f"cannot read the file: {exc.strerror or exc}"
+    text = ""
+    if not problem:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            problem = f"the file is not valid UTF-8 ({exc.reason} at byte {exc.start})"
+    if not problem and not text.strip():
+        problem = "the file is empty"
+    if problem:
+        raise EphemeralPromptFileError(f"{EPHEMERAL_PROMPT_FILE_ENV}={path}: {problem}")
+    return EphemeralPromptFile(text, hashlib.sha256(raw).hexdigest())
 
 
 def persist_personality(value: Any) -> bool:

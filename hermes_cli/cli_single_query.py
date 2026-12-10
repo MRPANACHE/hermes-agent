@@ -511,6 +511,10 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
         )
         cli._seeded_first_message = _SeededQueryMessage(seeded_query, seeded_images)
         return cli.run()
+    # Receipt for callers that pass the prompt via HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE: an older Hermes
+    # that ignores the variable never prints it. stderr only; stdout is the model's answer.
+    if getattr(cli, "ephemeral_prompt_file_sha256", None):
+        print(f"ephemeral_system_prompt_sha256: {cli.ephemeral_prompt_file_sha256}", file=sys.stderr, flush=True)
     cli._single_query_mode = True  # agent waits the full MCP cold-start before its only tool snapshot
     # Only the interactive run loop set this, so plugin tools dispatched from a `-q`/`-Q` turn got no
     # parent_agent (PluginContext.dispatch_tool reads it) — #67597.
