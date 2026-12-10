@@ -266,6 +266,14 @@ def run_oneshot(
         )
         return 2
 
+    # HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE, when set, is the prompt; unusable -> same error line and exit 2 as chat.
+    from hermes_cli.personality import EphemeralPromptFileError, load_ephemeral_prompt_file
+    try:
+        prompt_file = load_ephemeral_prompt_file()
+    except EphemeralPromptFileError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
+
     explicit_toolsets, toolsets_error = _validate_explicit_toolsets(toolsets)
     if toolsets_error:
         sys.stderr.write(toolsets_error)
@@ -304,6 +312,7 @@ def run_oneshot(
                 resume=resume,
                 reasoning=reasoning,
                 ledger=bool(usage_file),
+                system_prompt=prompt_file.text if prompt_file else None,
             )
         except BaseException as exc:
             # Capture anything escaping the agent (OSError from prompt_toolkit on a non-TTY pipe,
@@ -510,6 +519,7 @@ def _run_agent(
     resume: Optional[str] = None,
     reasoning: object = None,
     ledger: bool = False,
+    system_prompt: Optional[str] = None,
 ) -> tuple[str, dict]:
     """Build an AIAgent exactly like a normal CLI chat turn, run one conversation, and return
     ``(final_response, run_result)``. Imports are local to keep CLI startup cheap. *ledger* (set when
@@ -569,6 +579,8 @@ def _run_agent(
     ensure_mcp_discovery_before_agent_build(logger=logging.getLogger(__name__), single_query=True)
 
     skills_prompt = _build_preloaded_skills_prompt(skills)
+    if system_prompt:
+        skills_prompt = "\n\n".join(part for part in (system_prompt, skills_prompt) if part)
 
     # The try spans agent construction (not just ``chat``) so the store is always closed, even when
     # ``AIAgent(...)`` raises — the one-shot exit path hard-exits via os._exit and skips finalizers.

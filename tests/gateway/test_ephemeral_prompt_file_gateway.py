@@ -60,3 +60,42 @@ def test_set_but_blank_variable_raises_without_fallback(runner, monkeypatch, val
     monkeypatch.setenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "FROM-ENV")
     with pytest.raises(EphemeralPromptFileError, match=EPHEMERAL_PROMPT_FILE_ENV):
         _prompt(runner)
+
+
+# ---- a channel override must not beat or bypass the file ----
+
+@pytest.fixture
+def override_runner(runner, monkeypatch):
+    """Runner whose real ``_channel_override`` lookup finds a channel override for chat ``c``."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(runner, "_channel_override",
+                        lambda *a, **k: SimpleNamespace(system_prompt=" FROM-OVERRIDE "), raising=False)
+    return runner
+
+
+def test_valid_file_wins_over_channel_override(override_runner, tmp_path, monkeypatch):
+    path = tmp_path / "brief.txt"
+    path.write_text("FROM-FILE")
+    monkeypatch.setenv(EPHEMERAL_PROMPT_FILE_ENV, str(path))
+    assert _prompt(override_runner) == "FROM-FILE"
+
+
+@pytest.mark.parametrize("content", [None, b"", b"\xff\xfe"])
+def test_unusable_file_raises_even_with_channel_override(override_runner, tmp_path, monkeypatch, content):
+    path = tmp_path / "brief.txt"
+    if content is not None:
+        path.write_bytes(content)
+    monkeypatch.setenv(EPHEMERAL_PROMPT_FILE_ENV, str(path))
+    with pytest.raises(EphemeralPromptFileError, match=EPHEMERAL_PROMPT_FILE_ENV):
+        _prompt(override_runner)
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_blank_variable_raises_even_with_channel_override(override_runner, monkeypatch, value):
+    monkeypatch.setenv(EPHEMERAL_PROMPT_FILE_ENV, value)
+    with pytest.raises(EphemeralPromptFileError, match=EPHEMERAL_PROMPT_FILE_ENV):
+        _prompt(override_runner)
+
+
+def test_without_variable_channel_override_still_wins(override_runner):
+    assert _prompt(override_runner) == "FROM-OVERRIDE"
