@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def _point_ledger(monkeypatch, tmp_path):
     import cron.executions as executions
@@ -130,6 +132,34 @@ def test_recovery_does_not_mark_live_process_execution_unknown(monkeypatch, tmp_
 
     assert executions.recover_interrupted_executions() == 0
     assert executions.latest_execution("still-live")["status"] == "running"
+
+
+@pytest.mark.parametrize("status", ["claimed", "running"])
+def test_recovery_preserves_live_foreign_owner_without_recorded_start(monkeypatch, tmp_path, status):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    record = executions.create_execution("other-worker", source="builtin")
+    if status == "running":
+        executions.mark_execution_running(record["id"])
+
+    # Simulate another worker that could not read its own start time at claim.
+    owner_pid = os.getpid() + 1
+    with executions._transaction() as conn:
+        conn.execute(
+            "UPDATE executions SET process_id='other-worker', pid=?, "
+            "process_started_at=NULL WHERE id=?",
+            (owner_pid, record["id"]),
+        )
+    monkeypatch.setattr("gateway.status._pid_exists", lambda pid: pid == owner_pid)
+    assert executions.recover_interrupted_executions() == 0
+    preserved = executions.latest_execution("other-worker")
+    assert preserved["status"] == status
+    assert preserved["finished_at"] is None
+
+    # Missing metadata must not prevent recovery once the owner really exits.
+    monkeypatch.setattr("gateway.status._pid_exists", lambda pid: False)
+    assert executions.recover_interrupted_executions() == 1
+    assert executions.latest_execution("other-worker")["status"] == "unknown"
+    assert executions.recover_interrupted_executions() == 0
 
 
 def test_restart_marks_interrupted_execution_unknown_without_requeue(tmp_path):
