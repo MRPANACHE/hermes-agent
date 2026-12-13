@@ -418,6 +418,16 @@ class TestFocusRegainRedraw:
 
         assert calls == ["redraw"]
 
+    def test_first_focus_is_not_throttled_near_clock_origin(self, bare_cli, monkeypatch):
+        clock = MagicMock()
+        clock.monotonic.side_effect = [0.0, 0.5, 59.9, 60.0]
+        monkeypatch.setattr(cli_mod, "time", clock)
+        bare_cli._force_full_redraw = MagicMock()
+
+        for expected in [1, 1, 1, 2]:
+            bare_cli._schedule_focus_regain_redraw(min_interval=60.0)
+            assert bare_cli._force_full_redraw.call_count == expected
+
     def test_focus_regain_redraw_fires_again_after_interval(self, bare_cli):
         calls = []
         bare_cli._force_full_redraw = lambda: calls.append("redraw")

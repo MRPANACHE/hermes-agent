@@ -238,6 +238,12 @@ class TestLiveCatalog:
         assert "bytedance-seed/seedream-4.5" in ids        # Image-API-only model present
         assert "google/gemini-3-pro-image" in ids          # chat-catalog model present
         assert len(ids) == len(set(ids))                   # deduped
+        # A nonempty live catalog must not advertise fallback-only entries.
+        assert set(ids) == {
+            "openai/gpt-5.4-image-2",
+            "bytedance-seed/seedream-4.5",
+            "google/gemini-3-pro-image",
+        }
 
     def test_nous_portal_picker_excludes_image_api_catalog(self):
         """Nous Portal has no /images route; its picker must not offer
@@ -759,8 +765,10 @@ class TestImageApiSurface:
         from plugins.image_gen.openrouter import _IMAGE_API_MODELS, _build_providers
 
         by_name = {p.name: p for p in _build_providers()}
-        openrouter_ids = {m["id"] for m in by_name["openrouter"].list_models()}
-        nous_ids = {m["id"] for m in by_name["nous"].list_models()}
+        # These are the curated fallback tables, not a live availability guarantee.
+        with patch(_RUNTIME, side_effect=RuntimeError("offline")):
+            openrouter_ids = {m["id"] for m in by_name["openrouter"].list_models()}
+            nous_ids = {m["id"] for m in by_name["nous"].list_models()}
         assert "openai/gpt-image-2" in openrouter_ids
         assert set(_IMAGE_API_MODELS) <= openrouter_ids
         assert not (set(_IMAGE_API_MODELS) & nous_ids)
