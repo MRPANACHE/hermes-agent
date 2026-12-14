@@ -684,6 +684,7 @@ def reconcile_mcp_servers_with_config() -> dict[str, list[str]]:
         _lifecycle.shutdown_mcp_servers(scope=scope, names=set(stale))
     for key in lazy:
         _forget_lazy_server(key)
+    restart_mcp_servers_with_new_inputs(wanted)
     added = _awaiting_connect(wanted, scope)
     if added:
         discover_mcp_tools()
@@ -789,15 +790,27 @@ def restart_mcp_servers_with_new_inputs(names: set[str]) -> list[str]:
         if not owned and not borrowed:
             return []
         changed = sorted(name for name, _key in owned + borrowed)
+        gates = {("profile", scope, name) for name, _key in borrowed}
+        with _core._lock:
+            for name, key in owned:
+                # The connection gate also covers adopters that appear after this snapshot.
+                gates.add(("connection", key))
+        from tools import mcp_tool_handlers as _handlers
+        if not _handlers._try_drain_mcp_server_calls(gates):
+            logger.info("MCP server(s) %s: launch-input drift deferred until active calls finish", ", ".join(changed))
+            return []
         logger.info("MCP server(s) %s: launch inputs changed; reconnecting", ", ".join(changed))
-        if owned:
-            _lifecycle.shutdown_mcp_servers(scope=scope, names={name for name, _key in owned})
-        for _name, key in borrowed:
-            _registration._remove_server_scope(key, scope)
-        for name in changed:
-            _clear_connect_failure(name)
-        discover_mcp_tools()
-        return changed
+        try:
+            if owned:
+                _lifecycle.shutdown_mcp_servers(scope=scope, names={name for name, _key in owned})
+            for _name, key in borrowed:
+                _registration._remove_server_scope(key, scope)
+            for name in changed:
+                _clear_connect_failure(name)
+            discover_mcp_tools()
+            return changed
+        finally:
+            _handlers._finish_mcp_server_call_drain(gates)
 
 
 def _forget_lazy_server(key) -> None:

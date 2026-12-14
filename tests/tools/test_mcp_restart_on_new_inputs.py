@@ -2,10 +2,13 @@
 a new ``${VAR}`` value the server's ``env`` passes through restarts it with that value; a save that
 changes nothing it launches with leaves the live connection alone. Real stdio child, real config."""
 
+import asyncio
 import json
 import os
 import sys
+import threading
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -64,11 +67,39 @@ def test_restart_only_when_resolved_launch_inputs_change(monkeypatch, tmp_path):
         session = _pid_of(_core, "envecho")
         assert first and session
 
-        assert disc.restart_mcp_servers_with_new_inputs({"envecho"}) == []  # nothing it launches with moved
+        disc.reconcile_mcp_servers_with_config()
         assert _pid_of(_core, "envecho") == session
 
         save_env_value("DEMO_KEY", "second")  # what the settings form's secret save does
-        assert disc.restart_mcp_servers_with_new_inputs({"envecho"}) == ["envecho"]
+
+        # Hold a real async handler RPC on the MCP loop. Drift must leave it running and retry next tick.
+        from tools import mcp_tool_handlers as handlers
+        active = threading.Event()
+        async def make_release_event():
+            return asyncio.Event()
+        rpc_release = asyncio.run_coroutine_threadsafe(make_release_event(), _core._mcp_loop).result(5)
+
+        async def held_rpc(*_args, **_kwargs):
+            active.set()
+            await rpc_release.wait()
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text="ok")])
+
+        monkeypatch.setattr(handlers, "_call_tool_racing_stdio_death", held_rpc)
+        invoke = handlers._make_tool_handler("envecho", "key", 10)
+
+        def in_flight_call():
+            invoke({}, session_id="drift-race")
+
+        call = threading.Thread(target=in_flight_call)
+        call.start()
+        assert active.wait(5)
+        disc.reconcile_mcp_servers_with_config()
+        assert _pid_of(_core, "envecho") == session
+        _core._mcp_loop.call_soon_threadsafe(rpc_release.set)
+        call.join(5)
+        assert not call.is_alive()
+
+        disc.reconcile_mcp_servers_with_config()
         # Returns only once reconnected, so a later save compares against THIS connection's inputs.
         assert _pid_of(_core, "envecho") not in (None, session)
         assert _core._servers["envecho"]._resolved_identity != first
@@ -77,3 +108,76 @@ def test_restart_only_when_resolved_launch_inputs_change(monkeypatch, tmp_path):
         from tools.mcp_tool_lifecycle import shutdown_mcp_servers
         shutdown_mcp_servers()
         _loop._stop_mcp_loop()
+
+
+def test_mcp_call_drain_is_profile_scoped_and_closes_admission_atomically(monkeypatch):
+    from tools import mcp_tool_handlers as handlers
+    from tools import mcp_tool as core
+
+    monkeypatch.setattr(core, "_mcp_registry_scope", lambda: "profile-a")
+    active, release, queued = threading.Event(), threading.Event(), threading.Event()
+
+    def active_rpc():
+        with handlers._admit_mcp_server_call("shared"):
+            active.set()
+            assert release.wait(10)
+
+    call = threading.Thread(target=active_rpc)
+    call.start()
+    assert active.wait(5)
+    pair_a = {("profile", "profile-a", "shared")}
+    assert handlers._try_drain_mcp_server_calls(pair_a) is False
+
+    # The same connection remains usable by another profile while profile-a has active work.
+    monkeypatch.setattr(core, "_mcp_registry_scope", lambda: "profile-b")
+    with handlers._admit_mcp_server_call("shared"):
+        pass
+
+    release.set()
+    call.join(5)
+    assert not call.is_alive()
+    monkeypatch.setattr(core, "_mcp_registry_scope", lambda: "profile-a")
+    assert handlers._try_drain_mcp_server_calls(pair_a) is True
+
+    attempting = threading.Event()
+
+    def queued_rpc():
+        attempting.set()
+        with handlers._admit_mcp_server_call("shared"):
+            queued.set()
+
+    waiting = threading.Thread(target=queued_rpc)
+    waiting.start()
+    assert attempting.wait(5)
+    assert not queued.wait(2)
+    handlers._finish_mcp_server_call_drain(pair_a)
+    assert queued.wait(5)
+    waiting.join(5)
+    assert not waiting.is_alive()
+
+
+def test_shared_connection_drain_includes_adopter_calls(monkeypatch):
+    from tools import mcp_tool_handlers as handlers
+    from tools import mcp_tool as core
+
+    owner_key = ("profile-owner", "shared")
+    monkeypatch.setitem(core._servers, owner_key, object())
+    monkeypatch.setitem(core._server_tool_scopes, owner_key, {"profile-adopter"})
+    monkeypatch.setattr(core, "_mcp_registry_scope", lambda: "profile-adopter")
+    active, release = threading.Event(), threading.Event()
+
+    def adopter_call():
+        with handlers._admit_mcp_server_call("shared"):
+            active.set()
+            assert release.wait(10)
+
+    call = threading.Thread(target=adopter_call)
+    call.start()
+    assert active.wait(5)
+    owner_gate = {("connection", owner_key)}
+    assert handlers._try_drain_mcp_server_calls(owner_gate) is False
+    release.set()
+    call.join(5)
+    assert not call.is_alive()
+    assert handlers._try_drain_mcp_server_calls(owner_gate) is True
+    handlers._finish_mcp_server_call_drain(owner_gate)
