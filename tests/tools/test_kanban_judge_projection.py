@@ -85,13 +85,64 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(data['effective_delivery_goal'], 'verified_live')
         self.assertEqual(data['delivery_source'], 'native_transition')
 
-    def test_non_otto_original_live_delivery_is_not_a_grant(self):
+    OWNER_AGENTS = ('otto', 'emma', 'pippa', 'noor', 'pax')
+    REFUSED_AGENTS = ('otto-bram', 'felix', 'vera', 'magnus', 'magnus-assess', 'floki', 'unknown-agent',
+                      'Otto', 'otto ', 'otto,emma', '', None, ['otto'], {'otto': 1})
+
+    def live_original(self, agent=..., kind='codework'):
         self.runs[-1].summary = 'Current exact evidence'
         metadata = json.loads(self.task.body.split('\n', 1)[0])
-        metadata['delivery_goal'] = 'verified_live'
+        metadata.update(kind=kind, delivery_goal='verified_live')
+        if agent is ...:
+            metadata.pop('agent')
+        else:
+            metadata['agent'] = agent
         self.task.body = json.dumps(metadata)
-        with self.assertRaisesRegex(ValueError, 'unsupported original delivery goal'):
-            self.project()
+
+    def test_owner_agent_original_live_delivery_is_granted_like_otto(self):
+        for agent in self.OWNER_AGENTS:
+            with self.subTest(agent=agent):
+                self.live_original(agent)
+                data = json.loads(self.project().split('\n', 1)[1])
+                self.assertEqual(data['effective_delivery_goal'], 'verified_live')
+                self.assertEqual(data['delivery_source'], 'original_request')
+
+    def test_other_agent_original_live_delivery_is_not_a_grant(self):
+        for agent in (*self.REFUSED_AGENTS, ...):
+            with self.subTest(agent=agent):
+                self.live_original(agent)
+                with self.assertRaisesRegex(ValueError, 'unsupported original delivery goal'):
+                    self.project()
+
+    def test_live_delivery_still_requires_codework_kind_for_owner_agents(self):
+        for agent in self.OWNER_AGENTS:
+            with self.subTest(agent=agent):
+                self.live_original(agent, kind='operation')
+                with self.assertRaisesRegex(ValueError, 'unsupported original delivery goal'):
+                    self.project()
+
+    def test_owner_agent_live_transition_is_retained_and_others_are_refused(self):
+        for agent in (*self.OWNER_AGENTS, *self.REFUSED_AGENTS, ...):
+            with self.subTest(agent=agent):
+                self.comments.clear()
+                self.conn.execute('DELETE FROM task_events')
+                self.runs[-1].summary = 'Current exact evidence'
+                metadata = json.loads(self.task.body.split('\n', 1)[0])
+                metadata.update(kind='codework', delivery_goal='draft_pr')
+                if agent is ...:
+                    metadata.pop('agent')
+                else:
+                    metadata['agent'] = agent
+                self.task.body = json.dumps(metadata)
+                self.amendment(delivery_goal='verified_live')
+                if agent in self.OWNER_AGENTS:
+                    data = json.loads(self.project().split('\n', 1)[1])
+                    self.assertEqual(data['effective_delivery_goal'], 'verified_live')
+                    self.assertEqual(data['delivery_source'], 'native_transition')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'unsupported delivery event'):
+                        self.project()
+
 
     def test_large_history_is_deterministic_and_lossless_by_reference(self):
         self.amendment()
@@ -161,6 +212,10 @@ class ProjectionTests(unittest.TestCase):
             self.project()
 
     def test_unauthorized_delivery_change_denied(self):
+        # Alleen de eigenaar-agents van de operator mogen live; elke andere agent blijft geweigerd.
+        metadata = json.loads(self.task.body.split('\n', 1)[0])
+        metadata['agent'] = 'otto-bram'
+        self.task.body = json.dumps(metadata)
         self.amendment(delivery_goal='verified_live')
         with self.assertRaisesRegex(ValueError, 'unsupported delivery'):
             self.project()
