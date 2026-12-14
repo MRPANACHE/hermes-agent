@@ -1473,6 +1473,17 @@ def _goal_worker_authority(task, original, delivery):
 
 
 
+# Eigenaar-agents van de operator waarvan een Dolly-opdracht (codework) verified_live mag zijn,
+# elk voor de eigen bron-repo's. Alles daarbuiten (otto-bram, felix, vera, magnus, ...) blijft geweigerd.
+_VERIFIED_LIVE_OWNER_AGENTS = frozenset({"otto", "emma", "pippa", "noor", "pax"})
+
+
+def _verified_live_codework_allowed(original) -> bool:
+    agent = original.get("agent")
+    return (isinstance(agent, str) and agent in _VERIFIED_LIVE_OWNER_AGENTS
+            and original.get("kind") == "codework")
+
+
 def _goal_handoff_context(kb, conn, task) -> str:
     """Add exact same-task mandate sources outside bounded worker history.
 
@@ -1499,7 +1510,7 @@ def _goal_handoff_context(kb, conn, task) -> str:
     if ingress and ((information and effective is not None)
                     or (not information and effective not in ("draft_pr", "verified_live"))):
         raise ValueError("missing mandate context: invalid original delivery goal")
-    if ingress and effective == "verified_live" and (original.get("agent") != "otto" or original.get("kind") != "codework"):
+    if ingress and effective == "verified_live" and not _verified_live_codework_allowed(original):
         raise ValueError("missing mandate context: unsupported original delivery goal")
     amendments = []
     verified_comment_ids = set()
@@ -1530,7 +1541,7 @@ def _goal_handoff_context(kb, conn, task) -> str:
         goal = payload["delivery_goal"]
         if not ingress or information or goal not in ("draft_pr", "verified_live"):
             raise ValueError(f"missing mandate context: invalid delivery event {row['id']}")
-        if goal == "verified_live" and (original.get("agent") != "otto" or original.get("kind") != "codework"):
+        if goal == "verified_live" and not _verified_live_codework_allowed(original):
             raise ValueError(f"missing mandate context: unsupported delivery event {row['id']}")
 
         effective = goal
