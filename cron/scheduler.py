@@ -4429,9 +4429,9 @@ if __name__ == "__main__":
             setup_logging(hermes_home=_get_hermes_home(), mode="cron")
         except Exception:
             pass
-        raise SystemExit(
-            0 if _run_external_worker_payload(args.external_worker_file, args.ack_file) else 1
-        )
+        from cron.scheduler_worker_exit import run_payload_with_bounded_exit
+        raise SystemExit(run_payload_with_bounded_exit(
+            lambda: _run_external_worker_payload(args.external_worker_file, args.ack_file)))
     from hermes_agent.compat import install as _install_compat
 
     _install_compat()
