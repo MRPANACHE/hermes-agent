@@ -238,6 +238,16 @@ def _wake_refresh_loops(server_name: str) -> None:
 
 async def refresh_server_subscriptions(server, *, force: bool,
                                        failures: Optional[dict[str, tuple[int, float]]] = None) -> float:
+    from tools.mcp_tool_handlers import _try_admit_background_mcp_call
+    while True:
+        with _try_admit_background_mcp_call(server.name) as admitted:
+            if admitted:
+                return await _refresh_server_subscriptions(server, force=force, failures=failures)
+        await asyncio.sleep(0.1)
+
+
+async def _refresh_server_subscriptions(server, *, force: bool,
+                                        failures: Optional[dict[str, tuple[int, float]]] = None) -> float:
     """Re-subscribe this server's routes that are due (all of them when *force*, i.e. on a fresh
     connection, where the server may have lost soft state). A route disabled in the dashboard is left to
     lapse; turning it back on resubscribes it. A failed refresh is retried with exponential back-off:
@@ -443,11 +453,7 @@ def _make_events_handler(op: str, label: str, rpc, *, needs_name: bool = True, n
     """Like ``mcp_tool_handlers._make_utility_handler``, with ``name`` required and an optional consent gate."""
     def _factory(server_name: str, tool_timeout: float):
         def _handler(args: dict, **kwargs) -> str:
-            from tools import mcp_tool_discovery as _discovery  # lazy: import cycle
             from tools import mcp_tool_handlers as _handlers
-            server = _discovery._get_connected_server_for_call(server_name)
-            if not server or not server.session:
-                return tool_error(f"MCP server '{server_name}' is not connected")
             if needs_name and not isinstance(args.get("name"), str):
                 return tool_error("Missing required parameter 'name'")
             if args.get("arguments") is not None and not isinstance(args["arguments"], dict):
@@ -457,6 +463,16 @@ def _make_events_handler(op: str, label: str, rpc, *, needs_name: bool = True, n
                     return tool_error(invalid)
                 if error := _consent_error(server_name, args):
                     return error
+
+            with _handlers._admit_mcp_server_call(server_name):
+                return _invoke_admitted(args)
+
+        def _invoke_admitted(args: dict) -> str:
+            from tools import mcp_tool_discovery as _discovery  # lazy: import cycle
+            from tools import mcp_tool_handlers as _handlers
+            server = _discovery._get_connected_server_for_call(server_name)
+            if not server or not server.session:
+                return tool_error(f"MCP server '{server_name}' is not connected")
 
             async def _call():
                 async with server._rpc_lock:

@@ -205,6 +205,61 @@ class TestUnsubscribe:
 
 
 class TestRefresh:
+    def test_deferred_fresh_connection_still_resubscribes(self, home, monkeypatch):
+        from tools import mcp_tool as core
+        from tools import mcp_tool_handlers as handlers
+
+        _subscribe(FakeSession(_grant()))
+        key = ("felix", "ambush")
+        monkeypatch.setattr(core, "_mcp_registry_scope", lambda: "felix")
+        session = FakeSession(_grant())
+        monkeypatch.setitem(core._servers, key, _server(session))
+        gate = {("connection", key)}
+        assert handlers._try_drain_mcp_server_calls(gate)
+
+        async def scenario():
+            refresh = asyncio.create_task(events.refresh_server_subscriptions(core._servers[key], force=True))
+            await asyncio.sleep(0)
+            assert not session.sent
+            handlers._finish_mcp_server_call_drain(gate)
+            await asyncio.wait_for(refresh, 5)
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            handlers._finish_mcp_server_call_drain(gate)
+        assert [request["method"] for request in session.sent] == ["events/subscribe"]
+
+    def test_inflight_subscription_refresh_blocks_connection_rebind(self, home, monkeypatch):
+        from tools import mcp_tool as core
+        from tools import mcp_tool_handlers as handlers
+
+        _subscribe(FakeSession(_grant()))
+        key = ("felix", "ambush")
+        monkeypatch.setattr(core, "_mcp_registry_scope", lambda: "felix")
+
+        async def scenario():
+            started, release = asyncio.Event(), asyncio.Event()
+
+            class SlowSession(FakeSession):
+                async def send_request(self, request, result_type):
+                    started.set()
+                    await release.wait()
+                    return await super().send_request(request, result_type)
+
+            server = _server(SlowSession(_grant()))
+            monkeypatch.setitem(core._servers, key, server)
+            refresh = asyncio.create_task(events.refresh_server_subscriptions(server, force=True))
+            await asyncio.wait_for(started.wait(), 5)
+            drained = handlers._try_drain_mcp_server_calls({("connection", key)})
+            if drained:
+                handlers._finish_mcp_server_call_drain({("connection", key)})
+            release.set()
+            await refresh
+            assert drained is False
+
+        asyncio.run(scenario())
+
     def test_due_time_follows_the_grant(self):
         now = time.time()
         expires = datetime.fromtimestamp(now + 1000, UTC).isoformat()

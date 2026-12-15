@@ -683,8 +683,35 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         return bool(self._portable_mcp_servers)
 
     def get_portable_mcp_servers(self) -> dict[str, dict[str, Any]]:
-        """Return a defensive copy of enabled portable MCP server configs."""
-        return {name: dict(config) for name, config in self._portable_mcp_servers.items()}
+        """Return enabled portable servers with their current validated launch definitions."""
+        from hermes_cli.agent_plugins import load_agent_plugin
+        from hermes_cli.plugins_manifest import portable_mcp_server_name
+
+        with self._discovery_lock:
+            servers = {name: dict(config) for name, config in self._portable_mcp_servers.items()}
+            for plugin_key in set(self._portable_mcp_server_plugins.values()):
+                loaded = self._plugins.get(plugin_key)
+                if not loaded or not loaded.enabled:
+                    continue
+                manifest = loaded.manifest
+                path = manifest.path
+                if not path:
+                    continue
+                try:
+                    package = load_agent_plugin(Path(path), self.home_path / "plugin-data" / manifest.data_namespace)
+                except (OSError, ValueError):
+                    logger.warning("Portable MCP plugin '%s' could not be refreshed", plugin_key, exc_info=True)
+                    continue
+                for name, config in package.mcp_servers.items():
+                    name = portable_mcp_server_name(plugin_key, name)
+                    if self._portable_mcp_server_plugins.get(name) == plugin_key:
+                        # Autorisatie en budget blijven bij de geladen registratie; alleen de verbinding ververst.
+                        current = servers[name]
+                        for field in ("command", "args", "cwd", "env", "url", "headers", "strict_redirect_headers"):
+                            current.pop(field, None)
+                            if field in config:
+                                current[field] = config[field]
+            return servers
 
     def get_portable_mcp_server_plugins(self) -> dict[str, str]:
         return dict(self._portable_mcp_server_plugins)

@@ -7,7 +7,8 @@ import contextvars
 import inspect
 import json
 import time
-from contextlib import asynccontextmanager
+import threading
+from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -26,6 +27,89 @@ from tools.mcp_tool_errors import (
 
 logger = logging.getLogger("tools.mcp_tool")
 _MISSING = object()
+
+# Admission is profile-scoped even when several profiles share one MCPServerTask. A restart
+# closes these gates atomically before observing the active counts, so no call can slip between
+# the drain check and transport teardown.
+_MCP_CALL_CONDITION = threading.Condition()
+_MCP_CALL_STATE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+@contextmanager
+def _try_admit_background_mcp_call(server_name: str):
+    from tools.mcp_tool_scope import _resolve_server_key
+    scope = _core._mcp_registry_scope()
+    with _core._lock:
+        connection_key = _resolve_server_key(server_name, scope, current=False)
+        keys = {("profile", scope, server_name), ("connection", connection_key)}
+        with _MCP_CALL_CONDITION:
+            states = [_MCP_CALL_STATE.setdefault(key, {"active": 0, "draining": False}) for key in keys]
+            admitted = not any(state["draining"] for state in states)
+            if admitted:
+                for state in states:
+                    state["active"] += 1
+    try:
+        yield admitted
+    finally:
+        if admitted:
+            with _MCP_CALL_CONDITION:
+                for state in states:
+                    state["active"] -= 1
+                _MCP_CALL_CONDITION.notify_all()
+
+
+@contextmanager
+def _admit_mcp_server_call(server_name: str):
+    scope = _core._mcp_registry_scope()
+    from tools.mcp_tool_scope import _resolve_server_key
+    while True:
+        with _core._lock:
+            connection_key = _resolve_server_key(server_name, scope, current=False)
+        keys = {("profile", scope, server_name), ("connection", connection_key)}
+        with _MCP_CALL_CONDITION:
+            states = [_MCP_CALL_STATE.setdefault(key, {"active": 0, "draining": False}) for key in keys]
+            if any(state["draining"] for state in states):
+                _MCP_CALL_CONDITION.wait()
+                continue  # a borrowed rebind may have changed which connection this profile resolves to
+            for state in states:
+                state["active"] += 1
+            break
+    try:
+        yield
+    finally:
+        with _MCP_CALL_CONDITION:
+            for state in states:
+                state["active"] -= 1
+            _MCP_CALL_CONDITION.notify_all()
+
+
+def _try_drain_mcp_server_calls(gates: set[tuple[Any, ...]]) -> bool:
+    """Close call admission for these profile/server or shared-connection gates if idle.
+
+    A busy server is left serving and retried on the next reconcile tick. No active RPC is
+    cancelled, and the gate is closed before the zero-active check to prevent a dispatch race.
+    """
+    with _MCP_CALL_CONDITION:
+        states = [_MCP_CALL_STATE.setdefault(key, {"active": 0, "draining": False}) for key in gates]
+        if any(state["draining"] for state in states):
+            return False
+        for state in states:
+            state["draining"] = True
+        if any(state["active"] for state in states):
+            for state in states:
+                state["draining"] = False
+            _MCP_CALL_CONDITION.notify_all()
+            return False
+        return True
+
+
+def _finish_mcp_server_call_drain(gates: set[tuple[Any, ...]]) -> None:
+    with _MCP_CALL_CONDITION:
+        for key in gates:
+            state = _MCP_CALL_STATE.get(key)
+            if state is not None:
+                state["draining"] = False
+        _MCP_CALL_CONDITION.notify_all()
 
 declaration.on_change = invalidate_check_fn_cache
 
@@ -705,6 +789,10 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         error = _trust_gate_check(server_name, tool_name, booked, args)
         if error is not None:
             return error
+        with _admit_mcp_server_call(server_name):
+            return _invoke_admitted(args, kwargs, booked)
+
+    def _invoke_admitted(args: dict, kwargs: dict, booked: list) -> Any:
         server, error = None, _check_circuit_breaker(server_name)
         if error is None:
             server, error = _acquire_call_server(server_name, tool_timeout)
@@ -757,13 +845,16 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
     payload, ``required`` validated before any transport work."""
     def _factory(server_name: str, tool_timeout: float):
         def _handler(args: dict, **kwargs) -> str:
+            if required and not args.get(required):
+                return tool_error(f"Missing required parameter '{required}'")
+            with _admit_mcp_server_call(server_name):
+                return _invoke_admitted(server_name, tool_timeout, args)
+
+        def _invoke_admitted(server_name: str, tool_timeout: float, args: dict) -> str:
             from tools import mcp_tool_discovery as _discovery  # lazy: import cycle
             server = _discovery._get_connected_server_for_call(server_name)
             if not server or not server.session:
                 return tool_error(f"MCP server '{server_name}' is not connected")
-            if required and not args.get(required):
-                return tool_error(f"Missing required parameter '{required}'")
-
             async def _call():
                 async with server._rpc_lock:
                     result = await rpc(server.session, args, server_name)
