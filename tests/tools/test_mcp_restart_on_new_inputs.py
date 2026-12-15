@@ -104,6 +104,17 @@ def test_restart_only_when_resolved_launch_inputs_change(monkeypatch, tmp_path):
         assert _pid_of(_core, "envecho") not in (None, session)
         assert _core._servers["envecho"]._resolved_identity != first
         assert os.environ["DEMO_KEY"] == "second"
+
+        new_session = _pid_of(_core, "envecho")
+        mcp_path = plugin / "mcp.json"
+        config = json.loads(mcp_path.read_text(encoding="utf-8"))
+        config["mcpServers"]["envecho"]["args"] = ["new-argument"]
+        mcp_path.write_text(json.dumps(config), encoding="utf-8")
+        disc.reconcile_mcp_servers_with_config()
+        assert _pid_of(_core, "envecho") not in (None, new_session)
+        unchanged = _pid_of(_core, "envecho")
+        disc.reconcile_mcp_servers_with_config()
+        assert _pid_of(_core, "envecho") == unchanged
     finally:
         from tools.mcp_tool_lifecycle import shutdown_mcp_servers
         shutdown_mcp_servers()
