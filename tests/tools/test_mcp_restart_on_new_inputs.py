@@ -33,6 +33,42 @@ def _pid_of(core, name):
 
 @pytest.mark.no_isolate
 @pytest.mark.platforms("posix")
+def test_native_mcp_args_rebind_after_configuration_change(monkeypatch, tmp_path):
+    pytest.importorskip("mcp.server.mcpserver")
+    home = tmp_path / "home"
+    home.mkdir()
+    script = home / "server.py"
+    script.write_text(SERVER, encoding="utf-8")
+    config = home / "config.yaml"
+
+    def save(args):
+        config.write_text(json.dumps({"mcp_servers": {"envecho": {
+            "command": sys.executable, "args": [str(script), *args]}}}), encoding="utf-8")
+
+    save([])
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    from tools import mcp_tool_discovery as disc
+    from tools import mcp_tool_loop as loop
+    from tools.mcp_tool_common import _core
+
+    try:
+        disc.discover_mcp_tools()
+        original = _pid_of(_core, "envecho")
+        assert original
+        save(["new-argument"])
+        disc.reconcile_mcp_servers_with_config()
+        updated = _pid_of(_core, "envecho")
+        assert updated not in (None, original)
+        disc.reconcile_mcp_servers_with_config()
+        assert _pid_of(_core, "envecho") == updated
+    finally:
+        from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+        shutdown_mcp_servers()
+        loop._stop_mcp_loop()
+
+
+@pytest.mark.no_isolate
+@pytest.mark.platforms("posix")
 def test_restart_only_when_resolved_launch_inputs_change(monkeypatch, tmp_path):
     pytest.importorskip("mcp.server.mcpserver")
     home = tmp_path / "home"
