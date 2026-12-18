@@ -155,7 +155,7 @@ async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, mon
             assert started.exists() and old.returncode is None
             assert not scheduler.try_register_running_job("reconnect-first")
             inbound, admit = GatewayInboundMixin(), AsyncMock()
-            monkeypatch.setattr(inbound, "_handle_admitted_message", admit)
+            monkeypatch.setattr(GatewayInboundMixin, "_handle_admitted_message", admit)
             assert await inbound._handle_message(MessageEvent(text="work racing the reconnect"))
             admit.assert_not_awaited()
             assert await _reconnect_request(home, old.pid) == {"reconnected": False, "reason": "work_active"}

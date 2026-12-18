@@ -1287,7 +1287,7 @@ class GatewayInboundMixin(GatewayPluginInjectionMixin):
         with retirement.work() as admitted:
             if not admitted:
                 return t("gateway.busy.draining_maintenance")
-            return await self._handle_admitted_message(event)
+            return await GatewayInboundMixin._handle_admitted_message(self, event)
 
     async def _handle_admitted_message(self, event: MessageEvent) -> Optional[str]:
         from gateway.run import _AGENT_PENDING_SENTINEL
