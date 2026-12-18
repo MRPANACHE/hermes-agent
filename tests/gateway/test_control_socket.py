@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+import os
 import socket
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -35,6 +39,145 @@ def home(tmp_path: Path) -> Path:
 def _serve(home: Path, handlers=None):
     """Context helper: start a server in a fresh loop, yield inside coro."""
     return GatewayControlServer(home, verb_handlers=handlers)
+
+
+@asynccontextmanager
+async def _reconnect_socket(home, monkeypatch, **runner_settings):
+    from gateway.run import _start_gateway_start_control_socket
+    import gateway.control_socket as control
+
+    monkeypatch.setattr(control, "GatewayControlServer",
+                        lambda **kwargs: GatewayControlServer(home, **kwargs))
+    settings = dict(config=SimpleNamespace(multiplex_profiles=False), adapters={},
+                    _running=True, _draining=False, _external_drain_active=False,
+                    _active_work_count=lambda: 0, _running_cron_job_count=lambda: 0)
+    runner = SimpleNamespace(**(settings | runner_settings))
+    server = await _start_gateway_start_control_socket(runner)
+    assert server is not None
+    try:
+        yield
+    finally:
+        await server.stop()
+
+
+async def _reconnect_request(home, child_pid, **overrides):
+    params = {"server": "fleet", "expected_pid": os.getpid(), "expected_child_pid": child_pid}
+    result = await asyncio.to_thread(query_gateway_control, home, "reconnect-mcp",
+                                     params=params | overrides, timeout=16)
+    assert result is not None
+    return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count,shared,reason", [
+    (1, False, "work_active"), (None, False, "work_unknown"),
+    (0, True, "unsupported_gateway_scope"),
+])
+async def test_targeted_mcp_reconnect_refuses_active_or_unknown_work(home, monkeypatch, count, shared, reason):
+    from tools import mcp_tool_loop
+
+    reconnect = AsyncMock()
+    monkeypatch.setattr(mcp_tool_loop, "reconnect_cooperative_stdio", reconnect)
+    async with _reconnect_socket(home, monkeypatch, _active_work_count=lambda: count,
+                                 config=SimpleNamespace(multiplex_profiles=shared)):
+        assert await _reconnect_request(home, 100) == {"reconnected": False, "reason": reason}
+        assert await _reconnect_request(home, 100, expected_pid=os.getpid() + 1) == {
+            "reconnected": False, "reason": "gateway_changed"}
+    reconnect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_out_eof", [False, True])
+async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, monkeypatch, tmp_path, wait_out_eof):
+    from cron import scheduler
+    from gateway.platforms.event import MessageEvent
+    from gateway.run_inbound import GatewayInboundMixin
+    from tests.waiting import async_wait_until
+    from tools import mcp_tool as mcp, mcp_tool_loop
+    from tools.mcp_tool_transport import cooperative_stdio_processes
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "for line in sys.stdin:\n"
+        "    request = json.loads(line)\n"
+        "    if 'id' not in request: continue\n"
+        "    match request['method']:\n"
+        "        case 'initialize':\n"
+        "            result = {'protocolVersion': request['params']['protocolVersion'],\n"
+        "                      'capabilities': {'tools': {}}, 'serverInfo': {'name': 'probe', 'version': '1'}}\n"
+        "        case 'tools/list':\n"
+        "            result = {'tools': [{'name': 'pid', 'inputSchema': {'type': 'object'}}]}\n"
+        "        case 'tools/call':\n"
+        "            result = {'content': [{'type': 'text', 'text': str(os.getpid())}]}\n"
+        "        case _: result = {}\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n"
+        "if len(sys.argv) > 1:\n"
+        "    started, release = map(Path, sys.argv[1:])\n"
+        "    started.touch()\n"
+        "    while not release.exists(): time.sleep(0.01)\n",
+        encoding="utf-8",
+    )
+    started, release = tmp_path / "closing", tmp_path / "release"
+    settings = {"command": sys.executable, "graceful_reconnect": True, "connect_timeout": 30}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(mcp_tool_loop, "_running_loop", lambda: loop)
+    fleet, sibling = mcp.MCPServerTask("fleet"), mcp.MCPServerTask("sibling")
+    monkeypatch.setattr(mcp, "_servers", {"fleet": fleet, "sibling": sibling})
+    producer = None
+    try:
+        await fleet.start(settings | {"args": [str(probe), str(started), str(release)]})
+        await sibling.start(settings | {"args": [str(probe)]})
+        old, other = cooperative_stdio_processes[fleet], cooperative_stdio_processes[sibling]
+        assert old.stdin is not None
+        assert await _rpc_pid(fleet) == old.pid
+        assert await _rpc_pid(sibling) == other.pid
+
+        async with _reconnect_socket(home, monkeypatch, _running_cron_job_count=lambda: len(scheduler.get_running_job_ids())):
+            assert scheduler.try_register_running_job("work-first")
+            try:
+                assert await _reconnect_request(home, old.pid) == {"reconnected": False, "reason": "work_active"}
+                assert not old.stdin.is_closing()
+            finally:
+                scheduler.release_running_job("work-first")
+            producer = asyncio.create_task(_reconnect_request(home, old.pid))
+            await async_wait_until(started.exists, timeout=5)
+            assert started.exists() and old.returncode is None
+            assert not scheduler.try_register_running_job("reconnect-first")
+            inbound, admit = GatewayInboundMixin(), AsyncMock()
+            monkeypatch.setattr(inbound, "_handle_admitted_message", admit)
+            assert await inbound._handle_message(MessageEvent(text="work racing the reconnect"))
+            admit.assert_not_awaited()
+            assert await _reconnect_request(home, old.pid) == {"reconnected": False, "reason": "work_active"}
+            if wait_out_eof:
+                assert await producer == {"reconnected": None, "reason": "graceful_exit_unconfirmed",
+                                          "old_child_pid": old.pid}
+                assert old.returncode is None and cooperative_stdio_processes[fleet] is old
+                assert await _rpc_pid(sibling) == other.pid
+                return
+            release.touch()
+            receipt = await producer
+            assert receipt["reconnected"] is True
+            assert old.returncode == 0
+            assert receipt["old_child_pid"] == old.pid
+            assert receipt["new_child_pid"] != old.pid
+            assert await _rpc_pid(fleet) == receipt["new_child_pid"]
+            assert await _rpc_pid(sibling) == other.pid
+            assert scheduler.try_register_running_job("reconnect-first")
+            scheduler.release_running_job("reconnect-first")
+    finally:
+        release.touch()
+        if producer and not producer.done():
+            await producer
+        await fleet.shutdown()
+        await sibling.shutdown()
+
+
+async def _rpc_pid(server):
+    result = (await server.session.call_tool("pid", {})).model_dump(by_alias=True)
+    assert not result.get("isError")
+    return int(result["content"][0]["text"])
 
 
 # ---------------------------------------------------------------------------

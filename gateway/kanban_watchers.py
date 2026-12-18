@@ -281,6 +281,7 @@ class GatewayKanbanWatchersMixin:
         last_warn_at = 0
         results: Optional[list] = None
         dispatcher = _KanbanDispatcher(_kb, settings)
+        from hermes_cli.backend_retirement import retirement
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         while self._running:
@@ -297,6 +298,9 @@ class GatewayKanbanWatchersMixin:
             try:
                 # Finish bookkeeping for existing workers even while new work is paused.
                 admit_new = _kanban_dispatch_allowed() and not getattr(self, "_draining", False)
+                if not retirement.acquire():
+                    await self._sleep_between_ticks(interval)
+                    continue
                 self._kanban_dispatch_active_count = getattr(self, "_kanban_dispatch_active_count", 0) + 1
                 try:
                     # Re-read the auto-decompose toggle live so disabling it
@@ -312,6 +316,7 @@ class GatewayKanbanWatchersMixin:
                     bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
                 finally:
                     self._kanban_dispatch_active_count -= 1
+                    retirement.release()
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
                     held = _kbd.describe_suppression(res for _slug, res in (results or []))

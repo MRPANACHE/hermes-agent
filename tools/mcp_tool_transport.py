@@ -26,6 +26,69 @@ _PROBE_INITIALIZE_BODY = (  # JSON-RPC ``initialize`` body for the content-type 
     '{"jsonrpc":"2.0","id":"_probe","method":"initialize","params":{"protocolVersion":"2025-03-26",'
     '"capabilities":{},"clientInfo":{"name":"hermes-probe","version":"0.1"}}}')
 
+# Alleen de MCP-loop leest en schrijft dit register; de sleutel is de eigenaarstaak.
+cooperative_stdio_processes: dict[object, asyncio.subprocess.Process] = {}
+
+
+@asynccontextmanager
+async def _cooperative_stdio_client(owner, params, errlog):
+    """Opt-in POSIX MCP stdio where an EOF never escalates to process signals."""
+    import anyio
+    from mcp.client.stdio import get_default_environment
+    from mcp.shared.message import SessionMessage
+    from mcp.types import JSONRPCMessage
+    from pydantic import TypeAdapter
+
+    codec = TypeAdapter(JSONRPCMessage)
+    read_tx, read_rx = anyio.create_memory_object_stream(0)
+    write_tx, write_rx = anyio.create_memory_object_stream(0)
+    process = await asyncio.create_subprocess_exec(
+        params.command, *params.args, cwd=params.cwd,
+        env=get_default_environment() | (params.env or {}), stderr=errlog,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        limit=64 * 1024 * 1024, start_new_session=True,
+    )
+    stdin, stdout = process.stdin, process.stdout
+    assert stdin is not None and stdout is not None
+    cooperative_stdio_processes[owner] = process
+
+    async def read_stdout():
+        async with read_tx:
+            while line := await stdout.readline():
+                try:
+                    message = SessionMessage(codec.validate_json(
+                        line.decode(params.encoding, errors=params.encoding_error_handler)))
+                except ValueError as exc:
+                    message = exc
+                await read_tx.send(message)
+
+    async def write_stdin():
+        async with write_rx:
+            async for message in write_rx:
+                raw = message.message.model_dump_json(by_alias=True, exclude_unset=True)
+                stdin.write((raw + "\n").encode(params.encoding))
+                await stdin.drain()
+
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(read_stdout)
+            group.start_soon(write_stdin)
+            try:
+                async with read_rx, write_tx:
+                    yield read_rx, write_tx
+            finally:
+                group.cancel_scope.cancel()
+    finally:
+        stdin.close()
+        try:
+            # Laat de oude generatie niet achter naast een nieuwe: wacht op
+            # natuurlijke exit en blijf eventuele resterende uitvoer lezen.
+            while await stdout.read(65536):
+                pass
+            await process.wait()  # health: allow HX006 -- De onderhoudsaanroep heeft een eigen EOF-deadline; deze eigenaarstaak mag geen tweede generatie starten vóór de oude vanzelf eindigt.
+        finally:
+            cooperative_stdio_processes.pop(owner, None)
+
 
 def _content_type_base(resp) -> str:
     """``content-type`` header of *resp* without parameters, lowercased."""
@@ -384,26 +447,25 @@ class MCPServerTransportMixin:
             attach_self_to_kill_on_close_job()
         except Exception:
             logger.debug("job-object self-attach failed before stdio spawn", exc_info=True)
-        # Reap orphans of prior attempts first (else retries pile up zombie pairs); unscoped on purpose;
-        # off-loop because the reaper blocks up to 2s.
-        await asyncio.to_thread(_lifecycle._kill_orphaned_mcp_children)
-        pids_before = _lifecycle._snapshot_child_pids()  # so the new child can be identified after spawn
-        # Reap any orphaned subprocesses from prior failed connection attempts before spawning a new one.
-        # Without this, each retry in the run() reconnect loop spawns a fresh process pair while the
-        # previous failed pair lingers — leading to rapid zombie accumulation (see #57355, #57228). The
-        # unscoped sweep also opportunistically reaps orphans left by *other* servers that never reconnect;
-        # per-server filtering via ``server_name`` remains available for scoped call sites. Run in a worker
-        # thread: the reaper blocks up to 2s (SIGTERM → wait → SIGKILL) when orphans exist, which would
-        # otherwise stall the shared MCP event loop.
+        cooperative = os.name == "posix" and config.get("graceful_reconnect") is True
+        pids_before: set[int] = set()
+        if not cooperative:
+            # De coöperatieve variant wacht zelf op EOF-exit in plaats van
+            # de gewone, procesbrede opruimronde uit te voeren.
+            await asyncio.to_thread(_lifecycle._kill_orphaned_mcp_children)
+            pids_before = _lifecycle._snapshot_child_pids()
         new_pids: set = set()
         # Subprocess stderr goes to ~/.hermes/logs/mcp-stderr.log so banners can't corrupt the TUI.
         _config._write_stderr_log_header(self.name)
         stderr = _config._StderrTee(_config._get_mcp_stderr_log())
+        client = (_cooperative_stdio_client(self, server_params, stderr.sink) if cooperative
+                  else _core.stdio_client(server_params, errlog=stderr.sink))
         try:
-            async with _core.stdio_client(server_params, errlog=stderr.sink) as (read_stream, write_stream):
+            async with client as (read_stream, write_stream):
                 # New PIDs for force-kill cleanup, minus non-MCP children (slash_worker, LSP) racing
                 # into the window: they share the TUI's pgid — leaking them would killpg() the TUI.
-                new_pids = _filter_mcp_children(_lifecycle._snapshot_child_pids() - pids_before)
+                new_pids = ({cooperative_stdio_processes[self].pid} if cooperative else
+                            _filter_mcp_children(_lifecycle._snapshot_child_pids() - pids_before))
                 if new_pids:
                     self._track_spawned_children(new_pids)
                 self._stdio_child_pids = set(new_pids)  # so in-flight calls fail fast when the child dies

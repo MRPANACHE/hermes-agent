@@ -1,4 +1,4 @@
-"""Process-owned admission fence for cooperative Desktop backend retirement.
+"""Process-owned admission fence for retirement and temporary maintenance.
 
 The gate belongs to the process, not a profile or transport. Diagnostic ledgers alone cannot
 close the check/use race: every source of new work must reserve admission before dispatch.
@@ -55,6 +55,21 @@ class RetirementFence:
         finally:
             if admitted:
                 self.release()
+
+    @contextmanager
+    def idle_window(self):
+        """Reserve an exclusive window without starting the retirement protocol."""
+        with self._lock:
+            self._expire()
+            admitted = not (self._preparing or self._token is not None or self._active)
+            if admitted:
+                self._preparing = True
+        try:
+            yield admitted
+        finally:
+            if admitted:
+                with self._lock:
+                    self._preparing = False
 
     def prepare(self):
         from hermes_cli.web_server_idle_proof import idle_proof

@@ -1283,8 +1283,13 @@ class GatewayInboundMixin(GatewayPluginInjectionMixin):
             return event, source, is_internal
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
-        """Handle an incoming message from any platform: auth → command check → running-agent
-        interrupt → get/create session → build context → run agent → return response."""
+        from hermes_cli.backend_retirement import retirement
+        with retirement.work() as admitted:
+            if not admitted:
+                return t("gateway.busy.draining_maintenance")
+            return await self._handle_admitted_message(event)
+
+    async def _handle_admitted_message(self, event: MessageEvent) -> Optional[str]:
         from gateway.run import _AGENT_PENDING_SENTINEL
         _admitted = await self._hm_admit_event(event)
         if _admitted is None:
@@ -1293,14 +1298,8 @@ class GatewayInboundMixin(GatewayPluginInjectionMixin):
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)
-        # TERMINAL-DECLINE LATCH TEARDOWN. Deliberately placed AFTER admission,
-        # not on the adapter's raw inbound: profile routing, the ignored-channel
-        # guard, plugin hooks and user authorization all reject events above,
-        # and a rejected event must not be able to clear a refusal belonging to
-        # an active turn. This is also the single entry point every lane shares
-        # — Discord interaction passthrough builds its own MessageEvent and
-        # calls handle_message directly, so a teardown on the relay's inbound
-        # handler left those turns muted.
+        # Reset the terminal-decline latch only after auth/routing, including
+        # Discord passthrough, so rejected input cannot clear an active refusal.
 
         _paused_notice = self._hm_estop_gate(event, source, is_internal)
         if _paused_notice is not None:
@@ -1381,7 +1380,7 @@ class GatewayInboundMixin(GatewayPluginInjectionMixin):
                     agent_result=_agent_result, source=source, is_internal=is_internal, event=event,
                 )
             except Exception as _goal_exc:
-                logger.debug("post-turn hook failed: %s", _goal_exc)
+                logger.debug("post-turn hook failed: %s", _goal_exc, exc_info=True)
             return _agent_result
         finally:
             # One-shot restore (/moa, /model --once) must run on EVERY exit path (success,
