@@ -87,8 +87,8 @@ async def test_targeted_mcp_reconnect_refuses_active_or_unknown_work(home, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wait_out_eof", [False, True])
-async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, monkeypatch, tmp_path, wait_out_eof):
+@pytest.mark.parametrize("delay", [None, "eof", "startup"])
+async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, monkeypatch, tmp_path, delay):
     from cron import scheduler
     from gateway.platforms.event import MessageEvent
     from gateway.run_inbound import GatewayInboundMixin
@@ -100,6 +100,11 @@ async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, mon
     probe.write_text(
         "import json, os, sys, time\n"
         "from pathlib import Path\n"
+        "if len(sys.argv) > 1:\n"
+        "    started, release, waiting, ready = map(Path, sys.argv[1:])\n"
+        "    if started.exists():\n"
+        "        waiting.touch()\n"
+        "        while not ready.exists(): time.sleep(0.01)\n"
         "for line in sys.stdin:\n"
         "    request = json.loads(line)\n"
         "    if 'id' not in request: continue\n"
@@ -114,12 +119,16 @@ async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, mon
         "        case _: result = {}\n"
         "    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n"
         "if len(sys.argv) > 1:\n"
-        "    started, release = map(Path, sys.argv[1:])\n"
         "    started.touch()\n"
         "    while not release.exists(): time.sleep(0.01)\n",
         encoding="utf-8",
     )
     started, release = tmp_path / "closing", tmp_path / "release"
+    waiting, ready = tmp_path / "waiting", tmp_path / "ready"
+    if delay == "startup":
+        monkeypatch.setattr(mcp_tool_loop, "_COOPERATIVE_STDIO_READBACK_TIMEOUT", 2)
+    else:
+        ready.touch()
     settings = {"command": sys.executable, "graceful_reconnect": True, "connect_timeout": 30}
     loop = asyncio.get_running_loop()
     monkeypatch.setattr(mcp_tool_loop, "_running_loop", lambda: loop)
@@ -127,7 +136,7 @@ async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, mon
     monkeypatch.setattr(mcp, "_servers", {"fleet": fleet, "sibling": sibling})
     producer = None
     try:
-        await fleet.start(settings | {"args": [str(probe), str(started), str(release)]})
+        await fleet.start(settings | {"args": [str(probe), *map(str, (started, release, waiting, ready))]})
         await sibling.start(settings | {"args": [str(probe)]})
         old, other = cooperative_stdio_processes[fleet], cooperative_stdio_processes[sibling]
         assert old.stdin is not None
@@ -150,13 +159,22 @@ async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, mon
             assert await inbound._handle_message(MessageEvent(text="work racing the reconnect"))
             admit.assert_not_awaited()
             assert await _reconnect_request(home, old.pid) == {"reconnected": False, "reason": "work_active"}
-            if wait_out_eof:
+            if delay == "eof":
                 assert await producer == {"reconnected": None, "reason": "graceful_exit_unconfirmed",
                                           "old_child_pid": old.pid}
                 assert old.returncode is None and cooperative_stdio_processes[fleet] is old
                 assert await _rpc_pid(sibling) == other.pid
                 return
             release.touch()
+            if delay == "startup":
+                await async_wait_until(waiting.exists, timeout=5)
+                assert old.returncode == 0
+                assert await asyncio.wait_for(asyncio.shield(producer), timeout=5) == {
+                    "reconnected": None, "reason": "connection_readback_timeout", "old_child_pid": old.pid}
+                assert scheduler.try_register_running_job("work-after-reconnect-timeout")
+                scheduler.release_running_job("work-after-reconnect-timeout")
+                assert await _rpc_pid(sibling) == other.pid
+                return
             receipt = await producer
             assert receipt["reconnected"] is True
             assert old.returncode == 0
@@ -168,6 +186,7 @@ async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, mon
             scheduler.release_running_job("reconnect-first")
     finally:
         release.touch()
+        ready.touch()
         if producer and not producer.done():
             await producer
         await fleet.shutdown()

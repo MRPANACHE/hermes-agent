@@ -18,6 +18,7 @@ from tools.mcp_tool_common import _core
 from tools import mcp_tool_lifecycle as _lifecycle
 
 logger = logging.getLogger("tools.mcp_tool")
+_COOPERATIVE_STDIO_READBACK_TIMEOUT = 6
 
 
 class _LockCookie:
@@ -234,7 +235,15 @@ async def _reconnect_cooperative_stdio(server_name: str, expected_pid: int, expi
     if srv.session is previous:
         srv._ready.clear()
         srv._reconnect_event.set()
-    return await _cooperative_stdio_readback(srv, previous, process.pid)
+    try:
+        return await asyncio.wait_for(
+            _cooperative_stdio_readback(srv, previous, process.pid),
+            timeout=_COOPERATIVE_STDIO_READBACK_TIMEOUT,
+        )
+    except TimeoutError:
+        # Het oude kind is gestopt. Alleen de controle stopt hier; de bestaande
+        # eigenaarstaak houdt de nieuwe generatie en haar normale herstelpad.
+        return {"reconnected": None, "reason": "connection_readback_timeout", "old_child_pid": process.pid}
 
 
 async def _cooperative_stdio_readback(srv, previous, old_pid: int) -> dict:
