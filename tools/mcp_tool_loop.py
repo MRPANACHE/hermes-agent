@@ -18,6 +18,7 @@ from tools.mcp_tool_common import _core
 from tools import mcp_tool_lifecycle as _lifecycle
 
 logger = logging.getLogger("tools.mcp_tool")
+_COOPERATIVE_STDIO_READBACK_TIMEOUT = 6
 
 
 class _LockCookie:
@@ -204,6 +205,67 @@ def reconnect_mcp_server(server_name: str) -> bool:
     with _core._lock:
         server = _core._servers.get(_resolve_server_key(server_name))
     return server is not None and _signal_reconnect(server)
+
+
+async def _reconnect_cooperative_stdio(server_name: str, expected_pid: int, expires: float) -> dict:
+    from tools.mcp_tool_transport import cooperative_stdio_processes
+
+    # Geen alias/adoptie: alleen de ongescopete verbinding in een eigen proces.
+    with _core._lock:
+        srv = _core._servers.get(server_name)
+        shared = bool(_core._server_tool_scopes.get(server_name))
+    process = cooperative_stdio_processes.get(srv)
+    if shared or srv is None or process is None or process.stdin is None:
+        return {"reconnected": False, "reason": "no_owned_cooperative_stdio"}
+    if process.pid != expected_pid or process.returncode is not None or process.stdin.is_closing():
+        return {"reconnected": False, "reason": "child_changed"}
+    previous = srv.session
+    if (previous is None or not srv._ready.is_set() or srv._reconnect_event.is_set()
+            or srv._rpc_lock.locked() or srv._refresh_lock.locked()
+            or any(not task.done() for task in srv._inflight_tasks)):
+        return {"reconnected": False, "reason": "connection_busy_or_unknown"}
+    if time.monotonic() >= expires:
+        return {"reconnected": False, "reason": "start_deadline_expired"}
+
+    process.stdin.close()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=6)
+    except TimeoutError:
+        return {"reconnected": None, "reason": "graceful_exit_unconfirmed", "old_child_pid": process.pid}
+    if srv.session is previous:
+        srv._ready.clear()
+        srv._reconnect_event.set()
+    try:
+        return await asyncio.wait_for(
+            _cooperative_stdio_readback(srv, previous, process.pid),
+            timeout=_COOPERATIVE_STDIO_READBACK_TIMEOUT,
+        )
+    except TimeoutError:
+        # Het oude kind is gestopt. Alleen de controle stopt hier; de bestaande
+        # eigenaarstaak houdt de nieuwe generatie en haar normale herstelpad.
+        return {"reconnected": None, "reason": "connection_readback_timeout", "old_child_pid": process.pid}
+
+
+async def _cooperative_stdio_readback(srv, previous, old_pid: int) -> dict:
+    from tools.mcp_tool_transport import cooperative_stdio_processes
+
+    while True:
+        current = cooperative_stdio_processes.get(srv)
+        if (current is not None and current.pid != old_pid and current.returncode is None
+                and srv.session is not None and srv.session is not previous and srv._ready.is_set()):
+            return {"reconnected": True, "old_child_pid": old_pid, "new_child_pid": current.pid}
+        if srv._task is None or srv._task.done() or srv._shutdown_event.is_set() or srv._park_reason:
+            return {"reconnected": False, "reason": "connection_not_restored", "old_child_pid": old_pid}
+        await asyncio.sleep(0.1)
+
+
+async def reconnect_cooperative_stdio(server_name: str, expected_pid: int, *, expires: float) -> dict:
+    """Run the compare-and-close decision on the loop that owns the transport."""
+    loop = _running_loop()
+    if loop is None:
+        return {"reconnected": False, "reason": "mcp_state_unknown"}
+    future = asyncio.run_coroutine_threadsafe(_reconnect_cooperative_stdio(server_name, expected_pid, expires), loop)
+    return await asyncio.wrap_future(future)
 
 
 def _wait_for_server_session_ready(srv: Any, *, old_session: Any = None, timeout: float = 15.0) -> bool:

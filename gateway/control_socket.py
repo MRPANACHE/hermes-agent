@@ -10,6 +10,7 @@ Consumers PREFER the socket and fall back to the state-file/scan layer when it d
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import hashlib
 import inspect
@@ -117,6 +118,61 @@ def build_status_payload() -> dict[str, Any]:
     from gateway.status import read_runtime_status
     return {**(read_runtime_status() or {}), "protocol": CONTROL_PROTOCOL_VERSION,
             "answered_at": time.time(), "answering_pid": os.getpid()}
+
+
+def _reconnect_refusal(runner) -> Optional[str]:
+    # Gedeelde verbindingen kunnen door andere profielen zijn geadopteerd.
+    # Een API-/berichtadapter heeft bovendien eigen toelatingspaden.
+    try:
+        if runner.config.multiplex_profiles is not False or runner.adapters != {}:
+            return "unsupported_gateway_scope"
+        if not runner._running or runner._draining or runner._external_drain_active:
+            return "gateway_not_ready"
+        count = runner._active_work_count()
+        if type(count) is not int or count < 0:
+            return "work_unknown"
+        # De reguliere drain-teller levert nul bij een onleesbaar cron-register.
+        if count or runner._running_cron_job_count():
+            return "work_active"
+    except Exception:
+        logger.warning("Cannot establish gateway work state for MCP maintenance", exc_info=True)
+        return "work_unknown"
+    return None
+
+
+def reconnect_mcp_verb(runner, loop: asyncio.AbstractEventLoop) -> Callable:
+    """Reconnect one already-owned cooperative stdio client; never stop the gateway.
+
+    The socket is local. Bind the operation to both observed PIDs. A timeout is
+    indeterminate, not permission to retry; the operation retains its gate.
+    Multiplex and non-headless gateways do not support this operation.
+    """
+    from hermes_cli.backend_retirement import retirement
+
+    async def run(server: str, child_pid: int, expires: float) -> dict:
+        with retirement.idle_window() as admitted:
+            reason = _reconnect_refusal(runner) if admitted else "work_active"
+            if reason:
+                return {"reconnected": False, "reason": reason}
+            from tools.mcp_tool_loop import reconnect_cooperative_stdio
+            return await reconnect_cooperative_stdio(server, child_pid, expires=expires)
+
+    def handle(params: dict) -> dict:
+        server = params.get("server")
+        pid, child_pid = params.get("expected_pid"), params.get("expected_child_pid")
+        if (set(params) != {"server", "expected_pid", "expected_child_pid"}
+                or not isinstance(server, str) or not server
+                or type(pid) is not int or type(child_pid) is not int or child_pid <= 0):
+            return {"reconnected": False, "reason": "invalid_target"}
+        if pid != os.getpid():
+            return {"reconnected": False, "reason": "gateway_changed"}
+        future = asyncio.run_coroutine_threadsafe(run(server, child_pid, time.monotonic() + 5), loop)
+        try:
+            return future.result(timeout=15)
+        except concurrent.futures.TimeoutError:
+            return {"reconnected": None, "reason": "readback_pending"}
+
+    return handle
 
 
 class GatewayControlServer:
