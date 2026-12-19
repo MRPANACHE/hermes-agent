@@ -976,8 +976,9 @@ class TestProfileHomeExemptsHermesRoot:
         token = set_hermes_home_override(str(profile))
         try:
             assert os.path.realpath(str(root)) in ft._hermes_exempt_homes()
-            for name in ("LEDGER.md", "MEMORY.md", "SOUL.md", "AGENTS.md"):
+            for name in ("LEDGER.md", "MEMORY.md", "AGENTS.md"):
                 assert ft._protected_instruction_reason(str(root / name)) is None, name
+            assert ft._protected_instruction_reason(str(root / "SOUL.md")) == "SOUL.md"
             res = self._write(root / "LEDGER.md", "caliber fixed")
         finally:
             reset_hermes_home_override(token)
@@ -1015,6 +1016,66 @@ class TestProfileHomeExemptsHermesRoot:
             assert ft._hermes_exempt_homes() == (os.path.realpath(str(fake_profile)),)
         finally:
             reset_hermes_home_override(token)
+
+
+def test_unanswered_protected_patch_identifies_the_exact_pr_action(tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    from tools import approval, approval_context
+    from tools.file_tools import patch_tool
+
+    main = tmp_path / "panache-finance"
+    worktree = tmp_path / "finance-pr"
+    relative = "deploy/hermes/felix/SOUL.md"
+    (main / relative).parent.mkdir(parents=True)
+    (main / relative).write_text("# Fixture\n", encoding="utf-8")
+    git = ("git", "-C", str(main))
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", relative], check=True)
+    subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=test@example.test",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(worktree), "HEAD"], check=True)
+    monkeypatch.setattr(approval_context, "_get_approval_timeout", lambda: 0)
+    requests = []
+    key = approval_context.get_current_session_key()
+    approval.register_gateway_notify(key, lambda _: requests.extend(approval.list_gateway_approvals(key)))
+    try:
+        for root, marker in ((worktree, "one"), (worktree, "two"), (main, "one")):
+            target = root / relative
+            diff = f"*** Begin Patch\n*** Update File: {target}\n@@\n # Fixture\n+<!-- {marker} -->\n*** End Patch"
+            result = json.loads(patch_tool(mode="patch", patch=diff))
+            assert "Silence is not consent" in result["error"]
+            assert target.read_text(encoding="utf-8") == "# Fixture\n"
+        assert not approval.list_gateway_approvals(key)
+    finally:
+        approval.unregister_gateway_notify(key)
+
+    assert len({request["request_id"] for request in requests}) == 3
+    for request, root in zip(requests, (worktree, worktree, main), strict=True):
+        assert json.dumps(str((root / relative).resolve())) in request["command"]
+        assert request["allow_session"] is request["allow_permanent"] is False
+    assert len({request["command"] for request in requests}) == 3
+
+
+def test_live_profile_soul_refuses_unanswered_patch(tmp_path, monkeypatch):
+    import json
+
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.file_tools import patch_tool
+
+    profile = tmp_path / "hermes" / "profiles" / "felix"
+    profile.mkdir(parents=True)
+    target = profile / "SOUL.md"
+    target.write_text("# Fixture\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    token = set_hermes_home_override(str(profile))
+    try:
+        result = json.loads(patch_tool(path=str(target), old_string="# Fixture", new_string="# Changed"))
+    finally:
+        reset_hermes_home_override(token)
+    assert "no interactive user or gateway is present" in result["error"]
+    assert target.read_text(encoding="utf-8") == "# Fixture\n"
 
 
 class TestMultiplexProfileWriteGuardsAreProfileScoped:

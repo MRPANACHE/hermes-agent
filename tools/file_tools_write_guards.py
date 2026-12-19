@@ -11,6 +11,8 @@ whole-file overwrite of content this task never saw or that changed since.
 """
 
 import fnmatch
+import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -23,7 +25,8 @@ from tools.binary_extensions import (
     is_sqlite_sidecar,
 )
 from tools.file_tools_paths import (
-    _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
+    _expand_tilde, _resolve_entry_for_task, _resolve_path_for_task, _ssh_path_escapes_home,
+    _terminal_env_type_for_task)
 from tools.file_tools_read_tracking import _has_full_write_baseline, _is_own_blind_patch, _read_mtime_drifted
 import itertools
 
@@ -113,10 +116,10 @@ def _get_real_hermes_home() -> str | None:
 
 
 def _hermes_exempt_homes() -> tuple[str, ...]:
-    """Realpaths of the Hermes home tree(s) the protected-instruction gate must stay out of:
+    """Realpaths of the Hermes home tree(s) exempt from the project instruction rules:
     the ACTIVE profile's home, plus the Hermes ROOT when that home is a named profile
     (``<root>/profiles/<name>``). Exempting only the profile dir left the root's DIRECT files
-    (LEDGER.md / MEMORY.md / SOUL.md / AGENTS.md ...) to the ``.hermes`` component rule, which
+    (LEDGER.md / MEMORY.md / AGENTS.md ...) to the ``.hermes`` component rule, which
     gated them like a project-local ``<repo>/.hermes/config.yaml`` — fail-closed headless
     (#110630). They are the agent's own store, governed by their own guards, exactly like
     ``~/.hermes`` under the default profile. The root is added only when the shape really is a
@@ -233,13 +236,15 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
         resolved = os.path.realpath(normalized)
 
     # ~/.hermes itself is governed by its own guards (config.yaml hard-block,
-    # mirror guard, write_approval); this gate targets PROJECT-LOCAL files only.
+    # mirror guard, write_approval); only the live identity file needs this gate there.
     # Must run before the ``.hermes`` component rule, which would match the home.
     # ``_hermes_exempt_homes`` also covers the ROOT when the active home is a named
     # profile, so ~/.hermes/<file> cannot read as project-local ``.hermes`` config.
-    for real_home in _hermes_exempt_homes():
-        if resolved == real_home or resolved.startswith(real_home + os.sep):
-            return None
+    homes = _hermes_exempt_homes()
+    if live_soul := _live_soul_target(filepath, resolved, homes, task_id):
+        return live_soul
+    if any(resolved == home or resolved.startswith(home + os.sep) for home in homes):
+        return None
 
     for candidate in (normalized, resolved):
         base = os.path.basename(candidate)
@@ -256,11 +261,27 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     return None
 
 
+def _live_soul_target(filepath: str, resolved: str, homes: tuple[str, ...], task_id: str) -> str | None:
+    candidates = [Path(resolved)]
+    if os.path.basename(filepath).lower() == "soul.md":
+        try:
+            candidates.append(Path(_resolve_entry_for_task(filepath, task_id)))
+        except (OSError, ValueError, RuntimeError):
+            return "SOUL.md"
+    for path in candidates:
+        if path.name.lower() == "soul.md" and any(
+            path.parent == Path(home) or path.parent.parent == Path(home) / "profiles" for home in homes
+        ):
+            return path.name
+    return None
+
+
 _APPROVAL_UNAVAILABLE = "requires approval but the approval subsystem is unavailable."
 _NO_HUMAN = "requires approval but no interactive user or gateway is present to approve it."
 
 
-def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default") -> str | None:
+def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default", *,
+                                            proposal: str | None = None) -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
@@ -272,7 +293,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         f"Write to protected agent-instruction file(s): {targets}. "
         "These files steer future agent behavior; approval is always "
         "required (not bypassed by auto-approve).")
-    display = f"<write to {targets}>"
+    display = proposal or f"<write to {targets}>"
     blocked = (
         f"BLOCKED: write to protected agent-instruction file(s) ({targets}) "
         "{why} The user has NOT consented to this write. Do NOT retry it or "
@@ -346,7 +367,15 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     return timed_out if timed else denied
 
 
-def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:
+def _protected_write_targets(paths: list[str], entry_paths: list[str], task_id: str) -> tuple[str, ...]:
+    return (
+        *(str(_resolve_path_for_task(p, task_id)) for p in paths),
+        *(str(_resolve_entry_for_task(p, task_id)) for p in entry_paths),
+    )
+
+
+def _check_protected_instruction_write(paths: list[str], task_id: str = "default", *,
+                                       edit: tuple, entry_paths: list[str] | None = None) -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
     the ENTIRE multi-file patch (one prompt, all-or-nothing)."""
     enabled, extra = _protected_instruction_config()
@@ -356,7 +385,25 @@ def _check_protected_instruction_write(paths: list[str], task_id: str = "default
                            for p in paths) if r]
     if not reasons:
         return None
-    return _request_protected_instruction_approval(reasons, task_id)
+    entry_paths = entry_paths or []
+    try:
+        targets = _protected_write_targets(paths, entry_paths, task_id)
+    except (OSError, ValueError, RuntimeError):
+        return "BLOCKED: cannot resolve the targets of the protected edit for approval."
+    # De kaart onderscheidt ook twee voorstellen voor hetzelfde bestand. Stuur de
+    # inhoud zelf niet naar goedkeuringsadapters, hooks of notificaties.
+    digest = hashlib.sha256(json.dumps((edit, targets)).encode()).hexdigest()
+    display_paths = ", ".join(json.dumps(p) for p in dict.fromkeys(targets))
+    display = f"Protected {edit[0]}: {display_paths} (proposal SHA-256: {digest})"
+    if refusal := _request_protected_instruction_approval(reasons, task_id, proposal=display):
+        return refusal
+    try:
+        unchanged = _protected_write_targets(paths, entry_paths, task_id) == targets
+    except (OSError, ValueError, RuntimeError):
+        unchanged = False
+    if not unchanged:
+        return "BLOCKED: the targets of the protected edit changed while waiting for approval."
+    return None
 
 
 def _check_approval_required_write(paths: list[str], task_id: str = "default") -> str | None:
