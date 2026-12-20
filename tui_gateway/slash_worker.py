@@ -173,14 +173,20 @@ def main():
     # of MCP discovery: importing cli loads ~/.hermes/.env and sets HERMES_QUIET,
     # which MCP ``${VAR}`` interpolation in the runtime prep depends on.
     from cli import HermesCLI
+    from hermes_cli.personality import EphemeralPromptFileError
     _prepare_slash_worker_runtime()
 
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        # --provider pins the CLI to the parent agent's resolved provider (a MoA session's virtual
-        # "moa" provider included). Without it HermesCLI re-resolves from config and dispatches the
-        # MoA preset NAME to the configured real provider (#57283).
-        cli = HermesCLI(model=args.model or None, provider=args.provider or None,
-                        compact=True, resume=args.session_key, verbose=False)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            # --provider pins the CLI to the parent agent's resolved provider (a MoA session's virtual
+            # "moa" provider included). Without it HermesCLI re-resolves from config and dispatches the
+            # MoA preset NAME to the configured real provider (#57283).
+            cli = HermesCLI(model=args.model or None, provider=args.provider or None,
+                            compact=True, resume=args.session_key, verbose=False)
+    except EphemeralPromptFileError as e:
+        # Same contract as ``hermes chat``: the named prompt file is unusable -> error line + exit 2.
+        print(f"Error: {e}", file=sys.stderr, flush=True)
+        sys.exit(2)
     cli._slash_metrics_surface = None  # the TUI/Desktop client already counted the typed command
     cli.is_slash_worker = True
     # Spurious stdin-EOF recovery (same shared-file-description O_NONBLOCK issue as the gateway entry

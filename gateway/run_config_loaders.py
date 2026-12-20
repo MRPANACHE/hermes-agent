@@ -91,8 +91,13 @@ class GatewayConfigLoadersMixin:
 
     @staticmethod
     def _load_ephemeral_system_prompt() -> str:
-        """HERMES_EPHEMERAL_SYSTEM_PROMPT env first, then ``display.personality`` / ``agent.system_prompt``."""
+        """``HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE`` (raises when unusable), then the
+        ``HERMES_EPHEMERAL_SYSTEM_PROMPT`` env, then ``display.personality`` / ``agent.system_prompt``."""
         from gateway.run import _load_gateway_config
+        from hermes_cli.personality import load_ephemeral_prompt_file
+        from_file = load_ephemeral_prompt_file()
+        if from_file:
+            return from_file.text
         prompt = os.getenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "")
         if prompt:
             return prompt
@@ -130,6 +135,7 @@ class GatewayConfigLoadersMixin:
     ) -> str:
         """Ephemeral system prompt for this channel/thread.
 
+        ``HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE`` when set (wins over everything, fails closed), else
         ``channel_overrides`` when set, else the gateway prompt resolved from the CURRENT profile's
         config on every call (callers run inside ``_profile_runtime_scope``, so routed multiplex
         profiles get their own personality/system_prompt and ``/personality`` edits apply next turn).
@@ -140,6 +146,12 @@ class GatewayConfigLoadersMixin:
         boot-time snapshot of the launch profile's (#89161); ``/personality`` edits take effect on the next
         turn for the same reason.
         """
+        from hermes_cli.personality import load_ephemeral_prompt_file
+        # A set HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE is the only source: read and validate it first (raises
+        # when unusable), so it beats a channel override and an invalid file never falls back to one.
+        from_file = load_ephemeral_prompt_file()
+        if from_file:
+            return from_file.text
         override = self._channel_override(platform, chat_id, thread_id, parent_id)
         if override and override.system_prompt:
             return (override.system_prompt or "").strip()

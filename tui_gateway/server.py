@@ -2609,10 +2609,13 @@ def _rederive_per_model_route(model: str, runtime: dict) -> None:
 
 
 def _startup_system_prompt(cfg: dict, task_id: str) -> str:
-    """Config ephemeral system prompt + HERMES_TUI_SKILLS preload block. Hard-fails only when EVERY requested
-    skill is missing (cli.py parity): a typo'd name must not auto-block the Kanban task."""
+    """Ephemeral system prompt (HERMES_EPHEMERAL_SYSTEM_PROMPT_FILE when set, raising when unusable, else config)
+    + HERMES_TUI_SKILLS preload block. Hard-fails only when EVERY requested skill is missing (cli.py parity):
+    a typo'd name must not auto-block the Kanban task."""
     from hermes_cli.config import resolve_ephemeral_system_prompt_from_config
-    system_prompt = resolve_ephemeral_system_prompt_from_config(cfg)
+    from hermes_cli.personality import load_ephemeral_prompt_file
+    from_file = load_ephemeral_prompt_file()
+    system_prompt = from_file.text if from_file else resolve_ephemeral_system_prompt_from_config(cfg)
     startup_skills = _parse_tui_skills_env()
     if not startup_skills:
         return system_prompt
