@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban_db_dispatch
-from tools.terminal_scope import get_terminal_scope
+from terminal_backends.terminal_scope import get_terminal_scope
 
 
 class _StopSpawn(Exception):
@@ -49,7 +49,7 @@ def _spawn_env_for_profile_b(monkeypatch, tmp_path):
     """Run ``_default_spawn`` far enough to capture the worker env, never spawning anything."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
-    from tools import process_registry
+    from gateway import systemd_scope
 
     captured: list[dict] = []
 
@@ -57,7 +57,7 @@ def _spawn_env_for_profile_b(monkeypatch, tmp_path):
         captured.append(dict(env))
         raise _StopSpawn
 
-    monkeypatch.setattr(process_registry, "systemd_user_bus_env", _capture)
+    monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", _capture)
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -102,7 +102,7 @@ def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch)
 
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
-    from tools import process_registry
+    from gateway import systemd_scope
 
     captured: list[dict] = []
 
@@ -110,7 +110,7 @@ def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch)
         captured.append(dict(env))
         raise _StopSpawn
 
-    monkeypatch.setattr(process_registry, "systemd_user_bus_env", _capture)
+    monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", _capture)
     workspace = tmp_path / "ws"
     workspace.mkdir()
     kb.init_db()
@@ -179,7 +179,7 @@ def test_served_child_env_for_another_profile_drops_the_launch_home_mode(profile
     """A child acting for B (``hermes -p b`` workers, ``key_cmd`` helpers, browser drivers) must not
     inherit the LAUNCH profile's bridged ``TERMINAL_HOME_MODE``: B's child bridges its own
     ``terminal.home_mode``, and an inherited one wins wherever B's config leaves it unset (#146103)."""
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
 
     monkeypatch.setenv("TERMINAL_HOME_MODE", "profile")  # what the dispatcher's bridge exported
     env = served_profile_child_env(target_home=str(profile_b))
