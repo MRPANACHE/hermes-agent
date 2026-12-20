@@ -218,6 +218,12 @@ password or code goes into that frame only if the frame's own origin is the
 saved one, checked again inside the frame before the write; the surrounding
 page's origin never counts, and two such frames are refused as ambiguous.
 
+A browser with no CDP endpoint Hermes can attach to (a direct Browser Use Cloud
+session started without one) and the Lightpanda engine cannot be filled: the
+vault refuses with `supervisor_required` or `engine_unsupported` instead of
+asking you to open a page that is already open. Use the local browser,
+`/browser connect`, or `browser.engine: auto` for saved logins.
+
 **Does not:** protect against the page itself. Once a password is typed into a
 site, that site (and any script it runs) has it, exactly as when you type it
 yourself. On a cloud browser backend the vendor's browser sees the page like any
