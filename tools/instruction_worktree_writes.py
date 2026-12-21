@@ -230,9 +230,19 @@ def registration_write_reason(filepath: str, task_id: str = "default") -> str | 
     The proof that a directory is a linked worktree is its registration; a write to it by the file tools would
     forge that proof, so such a write ALWAYS asks, however the path is spelled (as written, resolved, or as a
     directory entry) and whichever operation (write, patch, V4A Add/Update/Delete/Move endpoint) names it.
-    A path that cannot be resolved asks as well."""
-    from tools.file_tools_paths import _expand_tilde, _resolve_base_dir, _resolve_entry_for_task, _resolve_path_for_task
+    A local path that cannot be resolved asks as well. Non-local backends have nothing to protect here: ``None``."""
+    from tools.file_tools_paths import (
+        _expand_tilde, _resolve_base_dir, _resolve_entry_for_task, _resolve_path_for_task, _terminal_env_type_for_task)
 
+    try:
+        if _terminal_env_type_for_task(task_id) != "local":
+            return None  # a container, ssh or hosted path is no host path: the allowance never applies there
+        from tools.environments.sandbox_scope import hosted_scope
+
+        if hosted_scope() is not None:
+            return None
+    except ImportError:  # releases without hosted sandboxes
+        pass
     try:
         spellings = {
             os.path.normpath(os.path.join(str(_resolve_base_dir(task_id)), _expand_tilde(filepath))),
