@@ -25,6 +25,7 @@ from tools.binary_extensions import (
 from tools.file_tools_paths import (
     _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.file_tools_read_tracking import _has_full_write_baseline, _is_own_blind_patch, _read_mtime_drifted
+from tools.instruction_worktree_writes import pr_worktree_write_allowed
 import itertools
 
 # Prefixes matched after realpath. macOS: /private/var mirrors /var — block the
@@ -352,8 +353,11 @@ def _check_protected_instruction_write(paths: list[str], task_id: str = "default
     enabled, extra = _protected_instruction_config()
     if not enabled:
         return None
-    reasons = [r for r in (_protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra)
-                           for p in paths) if r]
+    # A working copy for a PR that is no live instruction source needs no approval (operator decision
+    # 2026-11-23); every other path, mixed patches included, keeps asking.
+    reasons = [r for p in paths
+               if (r := _protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra))
+               and not pr_worktree_write_allowed(p, task_id)]
     if not reasons:
         return None
     return _request_protected_instruction_approval(reasons, task_id)
