@@ -527,6 +527,18 @@ def test_a_granted_path_is_never_written_unpinned_when_the_directory_is_a_symlin
     assert _stat_all(live_dir / "SOUL.md") == before
 
 
+def test_the_gate_itself_lets_a_worktree_through_and_asks_for_the_rest(unattended):
+    """The gate (``_check_protected_instruction_write``), not only the helper: what it passes and what it asks."""
+    import tools.file_tools_write_guards as guards
+
+    wt = _worktree(unattended)
+    live = unattended["home"] / "CLAUDE.md"
+    assert guards._check_protected_instruction_write([str(wt / "AGENTS.md")]) is None
+    for asked in ([str(wt / ".git")], [str(unattended["main"] / ".git" / "worktrees" / wt.name / "gitdir")],
+                  [str(live)], [str(wt / "AGENTS.md"), str(live)], [str(wt / "AGENTS.md"), str(wt / ".git")]):
+        assert "no interactive user or gateway is present" in guards._check_protected_instruction_write(asked), asked
+
+
 # ── gap 2: a planted .git or registration cannot open a live directory ──────────────────────────
 
 

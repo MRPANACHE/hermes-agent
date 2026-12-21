@@ -235,7 +235,7 @@ def registration_write_reason(filepath: str, task_id: str = "default") -> str | 
 
     try:
         spellings = {
-            os.path.normpath(os.path.join(str(_resolve_base_dir(task_id)), _expand_tilde(filepath, task_id))),
+            os.path.normpath(os.path.join(str(_resolve_base_dir(task_id)), _expand_tilde(filepath))),
             str(_resolve_path_for_task(filepath, task_id)),
             str(_resolve_entry_for_task(filepath, task_id))}
     except Exception:  # health: allow BLE001 -- security boundary: whatever cannot be judged keeps asking
