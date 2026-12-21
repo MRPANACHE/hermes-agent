@@ -257,6 +257,7 @@ def test_an_unscoped_shutdown_reload_reaches_the_daemon_with_its_own_tmp_dir(pro
         harness_dirs.namespace_harness_dirs(env, bu_cli._served_profile_tag())
     key = harness_dirs.daemon_identity({**env, "BU_NAME": "s1"})
     monkeypatch.setattr(bu_cli, "_driven_daemons", {key: hermes_home_key(a)})
+    monkeypatch.setattr(bu_cli, "_may_stop", lambda daemon, switching: True)  # the fake harness publishes no daemon to identify
     monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["browser-harness"])
     seen = []
     monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", lambda cmd, code, e, t: seen.append(e))
@@ -386,6 +387,7 @@ def test_a_browser_exec_that_routed_to_the_old_endpoint_during_a_connect_reloads
             latched.setdefault(ident, env.get("BU_CDP_URL"))
         return subprocess.CompletedProcess(cmd, 0, str(latched.get(ident)), "")
     monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", run)
+    monkeypatch.setattr(bu_cli, "_may_stop", lambda daemon, switching: True)  # the fake harness publishes no daemon to identify
     real_route = bu_cli._route_exec
     connects = []
 
@@ -432,6 +434,7 @@ def test_a_connect_that_lands_while_browser_exec_spawns_its_daemon_reloads_it(pr
             connects.append(server._browser_connect("r1", {"url": "http://127.0.0.1:9712"}))
         return subprocess.CompletedProcess(cmd, 0, str(latched.get(ident)), "")
     monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", run)
+    monkeypatch.setattr(bu_cli, "_may_stop", lambda daemon, switching: True)  # the fake harness publishes no daemon to identify
     with _profile_runtime_scope(a, hydrate_secrets=False):
         bs_cdp.set_live_cdp_override("http://127.0.0.1:9711")
         json.loads(bu_cli.browser_exec("print(1)", task_id="t1"))
