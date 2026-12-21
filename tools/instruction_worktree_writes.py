@@ -3,24 +3,50 @@
 Operator decision 2026-11-23 (standing): an agent may change instruction files (AGENTS.md, SOUL.md,
 CLAUDE.md, ...) in a repo working copy to make a PR, without approval per write. The change still goes
 through PR, CI, review and the repo's own rollout. The LIVE instructions stay behind the approval gate in
-``file_tools_write_guards``: profile homes, the account's own instruction files, and the main checkouts
-that agents read their instructions from.
+``file_tools_write_guards``: the account's own instruction files, other profiles' homes and the main checkouts
+that agents read their instructions from. (On this release that gate itself still exempts the ACTIVE Hermes
+home from its instruction-file ask: an older, separate gap that this module neither opens nor closes.)
 
 ``pr_worktree_write_allowed`` answers one question for ONE path: may the gate skip its approval prompt?
 It says yes only when ALL of these hold, judged on the path as written and on its realpath alike:
 
 * the terminal backend is the local host (a container or ssh path is not a host path);
-* the path lies in a git working copy (linked worktree or clone) with a valid ``.git``, inside a scratch
-  root: ``~/tmp``, ``~/<name>-wt`` or the Hermes runner's kanban workspaces;
-* the path is not under a protected location (below) and no git root above it is a main checkout;
-* an existing target is not hardlinked (realpath cannot see a hardlink to a live file).
+* the path lies in a LINKED GIT WORKTREE whose registration agrees both ways: the worktree's ``.git`` file
+  names ``<main>/.git/worktrees/<id>`` and that directory names the worktree's ``.git`` file back. A bare
+  ``.git`` directory (a clone or ``git init``) is no proof and keeps asking: the file tools cannot forge a
+  registration because a write to a ``.git`` entry or to ``.git/worktrees/**`` always asks
+  (``registration_write_reason``);
+* that worktree lies inside a scratch root: ``~/tmp``, ``~/<name>-wt`` or the Hermes runner's kanban workspaces;
+* the path is not under a protected location (below) and no worktree root above it is a main checkout;
+* an existing target is not hardlinked.
+
+Protected locations: system trees, the account's tool homes, every Hermes profile under ``~/.hermes/profiles``
+WITH the target of a profile symlink, the active Hermes home and the workspaces named in the live-source list.
 
 Anything else, an unreadable live-source list included, answers no and the gate asks as before. Nothing
 here reads the environment: ``HOME`` or a flag cannot move a boundary, only files owned by root can.
+
+The answer alone does not make a write safe: between the check and the write the file or a directory above it
+can be swapped for a symlink to a live file. So an allowed path is also GRANTED for the rest of the tool call
+(``grant_scope``), and the file operations write a granted path with ``pinned_write`` / ``pinned_delete`` /
+``pinned_move``: every directory is opened without following a symlink and the temp file, rename or unlink
+happens relative to that open directory. A swap can then never redirect the write: the worst it does is make
+the write fail, or land in the directory that was checked. The write replaces the directory entry and never
+opens the old file, so a hardlink swapped in cannot be written through either.
+
+What no check inside this process can prevent: a process of the same account that renames a directory above
+the target (or edits ``.git``/the registration) in the microseconds between the readlink of the open directory
+and the rename. The guarantee holds against the file tools and against a symlink or hardlink swap, not against
+a shell that actively rebuilds the worktree around the write. Linux only: elsewhere the allowance stays off.
 """
 
+import contextlib
 import json
 import os
+import secrets
+import stat
+import sys
+import threading
 from pathlib import Path
 
 try:  # POSIX only: the account home comes from the password database, never from $HOME
@@ -116,6 +142,21 @@ def _in_runner_workspace(path: str, hermes_tree: str) -> bool:
     return parts[:2] == list(_RUNNER_WORKSPACES) and len(parts) > 2
 
 
+def _profile_trees(homes: set[str]) -> list[str]:
+    """Realpath of every Hermes profile of the given homes, a profile that is a symlink included: the symlink
+    target (a scratch directory) is as live as ``~/.hermes/profiles/<name>`` itself. A profile list that exists
+    but cannot be read raises: the caller then asks."""
+    trees = []
+    for home in homes:
+        profiles = os.path.join(home, ".hermes", "profiles")
+        try:
+            names = os.listdir(profiles)
+        except FileNotFoundError:
+            continue
+        trees.extend(os.path.realpath(os.path.join(profiles, name)) for name in names)
+    return trees
+
+
 def _protected_location(path: str, workspaces: list[str], homes: set[str]) -> bool:
     for tree in _SYSTEM_TREES:
         if _within(path, tree):
@@ -125,13 +166,15 @@ def _protected_location(path: str, workspaces: list[str], homes: set[str]) -> bo
     for tree in _hermes_trees():
         if _within(path, tree) and not _in_runner_workspace(path, tree):
             return True
+    if any(_within(path, tree) for tree in _profile_trees(homes)):
+        return True
     for home in homes:
         if os.path.dirname(path) == home:  # CLAUDE.md, AGENTS.md, SOUL.md ... of the account itself
             return True
         for name in _HOME_PROTECTED_DIRS:
-            tree = os.path.join(home, name)
-            if _within(path, tree) and not (name == ".hermes" and _in_runner_workspace(path, tree)):
-                return True
+            for tree in {os.path.join(home, name), os.path.realpath(os.path.join(home, name))}:
+                if _within(path, tree) and not (name == ".hermes" and _in_runner_workspace(path, tree)):
+                    return True
     return False
 
 
@@ -147,35 +190,70 @@ def _in_scratch(path: str, homes: set[str]) -> bool:
     return any(_in_runner_workspace(path, tree) for tree in _hermes_trees())
 
 
-def _is_git_root(directory: str) -> bool:
-    """``directory`` holds a structurally valid ``.git``: a repository, or a linked worktree that points back."""
+def _first_line(path: str) -> str:
+    with open(path, encoding="utf-8-sig", errors="replace") as handle:
+        return handle.readline(4096).strip()
+
+
+def _is_linked_worktree(directory: str) -> bool:
+    """``directory`` is the root of a linked git worktree whose registration agrees both ways.
+
+    Forth: its ``.git`` is a plain file ``gitdir: <main>/.git/worktrees/<id>`` and that admin directory is a
+    real directory of a real repository (``<main>/.git`` with ``HEAD`` and ``objects``), whose ``commondir``
+    leads back to ``<main>/.git``. Back: the admin directory's ``gitdir`` file names ``<directory>/.git``. Every
+    path is compared as written, symlinks are refused, so a lookalike cannot borrow a registration. A
+    ``.git`` directory (clone, ``git init``) is no worktree: nothing the file tools can write is evidence."""
     marker = os.path.join(directory, ".git")
     try:
-        if os.path.islink(marker):
+        if directory != os.path.realpath(directory) or not stat.S_ISREG(os.lstat(marker).st_mode):
             return False
-        if os.path.isdir(marker):
-            return os.path.isfile(os.path.join(marker, "HEAD")) and os.path.isdir(os.path.join(marker, "objects"))
-        if not os.path.isfile(marker):
-            return False
-        with open(marker, encoding="utf-8-sig", errors="replace") as handle:
-            first = handle.readline(4096).strip()
+        first = _first_line(marker)
         if not first.startswith("gitdir:"):
             return False
-        gitdir = os.path.realpath(os.path.join(directory, first[len("gitdir:"):].strip()))
-        if not (os.path.isfile(os.path.join(gitdir, "HEAD")) and os.path.isfile(os.path.join(gitdir, "commondir"))):
+        admin = os.path.normpath(os.path.join(directory, first[len("gitdir:"):].strip()))
+        common = os.path.dirname(os.path.dirname(admin))
+        if (admin != os.path.realpath(admin) or os.path.basename(os.path.dirname(admin)) != "worktrees"
+                or os.path.basename(common) != ".git" or common != os.path.realpath(common)):
             return False
-        with open(os.path.join(gitdir, "gitdir"), encoding="utf-8-sig", errors="replace") as handle:
-            back = handle.readline(4096).strip()
-        return os.path.realpath(back) == os.path.realpath(marker)
+        if not (os.path.isfile(os.path.join(common, "HEAD")) and os.path.isdir(os.path.join(common, "objects"))
+                and os.path.isfile(os.path.join(admin, "HEAD"))):
+            return False
+        if os.path.normpath(os.path.join(admin, _first_line(os.path.join(admin, "commondir")))) != common:
+            return False
+        return os.path.normpath(_first_line(os.path.join(admin, "gitdir"))) == marker
     except OSError:
         return False
+
+
+def registration_write_reason(filepath: str, task_id: str = "default") -> str | None:
+    """A label when ``filepath`` is a ``.git`` entry or lies in ``.git/worktrees``, else ``None``.
+
+    The proof that a directory is a linked worktree is its registration; a write to it by the file tools would
+    forge that proof, so such a write ALWAYS asks, however the path is spelled (as written, resolved, or as a
+    directory entry) and whichever operation (write, patch, V4A Add/Update/Delete/Move endpoint) names it.
+    A path that cannot be resolved asks as well."""
+    from tools.file_tools_paths import _expand_tilde, _resolve_base_dir, _resolve_entry_for_task, _resolve_path_for_task
+
+    try:
+        spellings = {
+            os.path.normpath(os.path.join(str(_resolve_base_dir(task_id)), _expand_tilde(filepath))),
+            str(_resolve_path_for_task(filepath, task_id)),
+            str(_resolve_entry_for_task(filepath, task_id))}
+    except Exception:  # health: allow BLE001 -- security boundary: whatever cannot be judged keeps asking
+        return ".git (worktree registration)"
+    for spelling in spellings:
+        parts = [part.casefold() for part in os.path.normpath(spelling).split(os.sep)]
+        for index, part in enumerate(parts):
+            if part == ".git" and (index == len(parts) - 1 or parts[index + 1] == "worktrees"):
+                return ".git (worktree registration)"
+    return None
 
 
 def _git_roots_above(path: str) -> list[str]:
     roots = []
     current = os.path.dirname(path)
     while True:
-        if _is_git_root(current):
+        if _is_linked_worktree(current):
             roots.append(current)
         parent = os.path.dirname(current)
         if parent == current:
@@ -212,10 +290,48 @@ def _not_hardlinked(real: str) -> bool:
         return False
 
 
+# ── grants: what the gate allowed in this tool call, and what the file operations then write pinned ──
+
+_state = threading.local()
+
+
+@contextlib.contextmanager
+def grant_scope():
+    """Around one write_file / patch call: the paths the gate lets through are granted inside it only."""
+    previous = getattr(_state, "grants", None)
+    _state.grants = {}
+    try:
+        yield
+    finally:
+        _state.grants = previous
+
+
+def _grants() -> dict | None:
+    return getattr(_state, "grants", None)
+
+
+def granted_path(filepath: str, entry: bool = False) -> str | None:
+    """The path the gate checked for ``filepath`` (``entry``: the directory entry itself, for delete and move),
+    or ``None`` when the gate granted nothing for it. The file tools write THIS path, never a fresh resolution
+    of ``filepath``: a swap after the check then cannot change where the write lands."""
+    grants = _grants()
+    found = grants.get(filepath) if grants else None
+    return found[1 if entry else 0] if found else None
+
+
+def is_granted(path: str) -> bool:
+    """``path`` (as handed to a file operation) is one the gate granted in this tool call."""
+    grants = _grants()
+    return bool(grants) and any(os.path.normpath(path) in keys for keys in grants.values())
+
+
 def _allowed(filepath: str, task_id: str) -> bool:
     from tools.file_tools_paths import (
-        _expand_tilde, _resolve_base_dir, _resolve_path_for_task, _terminal_env_type_for_task)
+        _expand_tilde, _resolve_base_dir, _resolve_entry_for_task, _resolve_path_for_task,
+        _terminal_env_type_for_task)
 
+    if sys.platform != "linux":
+        return False  # the pinned write needs /proc/self/fd and openat semantics
     if _terminal_env_type_for_task(task_id) != "local":
         return False
     try:
@@ -232,8 +348,14 @@ def _allowed(filepath: str, task_id: str) -> bool:
     # fails here) and where it really lands (a working-copy name that points at a live file fails there).
     written = os.path.normpath(os.path.join(str(_resolve_base_dir(task_id)), _expand_tilde(filepath)))
     real = os.path.realpath(str(_resolve_path_for_task(filepath, task_id)))
-    return (_acceptable_location(written, workspaces) and _acceptable_location(real, workspaces)
-            and _not_hardlinked(real))
+    if not (_acceptable_location(written, workspaces) and _acceptable_location(real, workspaces)
+            and _not_hardlinked(real)):
+        return False
+    grants = _grants()
+    if grants is not None:
+        entry = os.path.normpath(str(_resolve_entry_for_task(filepath, task_id)))
+        grants[filepath] = (real, entry)
+    return True
 
 
 def pr_worktree_write_allowed(filepath: str, task_id: str = "default") -> bool:
@@ -242,3 +364,126 @@ def pr_worktree_write_allowed(filepath: str, task_id: str = "default") -> bool:
         return _allowed(filepath, task_id)
     except Exception:  # health: allow BLE001 -- security boundary: whatever cannot be judged keeps asking
         return False
+
+
+# ── the pinned write ─────────────────────────────────────────────────────────────────────────────
+
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+class _Refused(Exception):
+    """The pinned operation found the path no longer what the gate checked: nothing was written."""
+
+
+@contextlib.contextmanager
+def _pinned_parent(path: str, *, create: bool):
+    """Yield ``(dir_fd, name)``: ``path``'s directory opened component by component without following a symlink.
+
+    Once open, the directory is judged by where it really lives (``/proc/self/fd``): it must be the spelled
+    directory, and a PR working copy that is no live source. Missing directories are created only after that,
+    relative to the open directory, so a swap cannot redirect them either."""
+    parts = path.split(os.sep)[1:]
+    if not os.path.isabs(path) or os.path.normpath(path) != path or not parts or parts[-1] in ("", ".", ".."):
+        raise _Refused("the path is not an absolute, normalised file path")
+    workspaces = _live_workspaces()
+    if workspaces is None:
+        raise _Refused("the list of live instruction sources cannot be read")
+    fds: list[int] = []
+    try:
+        fds.append(os.open(os.sep, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)))
+        missing: list[str] = []
+        for index, part in enumerate(parts[:-1]):
+            try:
+                fds.append(os.open(part, _DIR_FLAGS, dir_fd=fds[-1]))
+            except FileNotFoundError:
+                missing = parts[index:-1]
+                break
+            except OSError as exc:  # ELOOP: a symlink; ENOTDIR: a file in the way
+                raise _Refused(f"{part!r} is not a plain directory ({exc.strerror})") from exc
+        opened = parts[:len(parts) - 1 - len(missing)]
+        if os.readlink(f"/proc/self/fd/{fds[-1]}") != os.sep + os.sep.join(opened):
+            raise _Refused("a directory of the path was moved")
+        if not _acceptable_location(path, workspaces) or not _not_hardlinked_entry(fds[-1], parts[-1]):
+            raise _Refused("the path is no longer in a PR working copy that is not a live instruction source")
+        if missing and not create:
+            raise FileNotFoundError(path)
+        for part in missing:
+            os.mkdir(part, 0o777, dir_fd=fds[-1])
+            fds.append(os.open(part, _DIR_FLAGS, dir_fd=fds[-1]))
+        yield fds[-1], parts[-1]
+    finally:
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _not_hardlinked_entry(dir_fd: int, name: str) -> bool:
+    """Same rule as ``_not_hardlinked``, on the entry itself (a symlink is judged by the link, not its target)."""
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_nlink <= 1
+    except FileNotFoundError:
+        return True
+
+
+def _refusal(path: str, why: object) -> str:
+    return (f"Refused to change {path}: {why}. The path changed after the approval check, so nothing was written "
+            "or removed; check it and try again.")
+
+
+def pinned_write(path: str, data: bytes) -> str | None:
+    """Replace ``path`` with ``data`` inside the directory that was checked; ``None`` on success, else an error.
+
+    The temp file is created in that open directory and renamed over the NAME: whatever the name holds now
+    (a symlink, a hardlink) is replaced, never opened, so only this working copy's entry changes."""
+    try:
+        with _pinned_parent(path, create=True) as (dir_fd, name):
+            try:
+                existing = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                mode = stat.S_IMODE(existing.st_mode) if stat.S_ISREG(existing.st_mode) else None
+            except FileNotFoundError:
+                mode = None
+            tmp = f".hermes-tmp.{secrets.token_hex(6)}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                         0o666 if mode is None else 0o600, dir_fd=dir_fd)
+            try:
+                if mode is not None:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(fd, mode)  # before any content, as the unpinned write does
+                with open(fd, "wb") as handle:
+                    handle.write(data)
+                os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp, dir_fd=dir_fd)
+                raise
+    except _Refused as exc:
+        return _refusal(path, exc)
+    except OSError as exc:
+        return f"{exc.strerror or exc}: {exc.filename or path}"
+    return None
+
+
+def pinned_delete(path: str) -> str | None:
+    """Remove the entry ``path`` (a symlink is removed, not followed) in the checked directory; ``None`` on success."""
+    try:
+        with _pinned_parent(path, create=False) as (dir_fd, name):
+            os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None  # already gone, as the unpinned delete treats it
+    except _Refused as exc:
+        return _refusal(path, exc)
+    except OSError as exc:
+        return f"{exc.strerror or exc}: {path}"
+    return None
+
+
+def pinned_move(src: str, dst: str) -> str | None:
+    """Rename entry ``src`` to ``dst``, both inside checked directories; ``None`` on success."""
+    try:
+        with _pinned_parent(src, create=False) as (src_fd, src_name), _pinned_parent(dst, create=False) as (dst_fd, dst_name):
+            os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+    except _Refused as exc:
+        return _refusal(f"{src} -> {dst}", exc)
+    except OSError as exc:
+        return f"{exc.strerror or exc}: {src} -> {dst}"
+    return None
