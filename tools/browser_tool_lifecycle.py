@@ -756,8 +756,8 @@ def cleanup_all_browsers() -> None:
         pass
 
     def _stop_harness():
-        from tools.browser_use_cli import stop_harness_daemons
-        stop_harness_daemons()
+        from tools.browser_use_cli import release_harness_daemons
+        release_harness_daemons()  # not under another live process's running call
     _best_effort("Browser Use harness daemon stop", _stop_harness)
 
     _install._discover_homebrew_node_dirs.cache_clear()

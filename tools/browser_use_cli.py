@@ -670,9 +670,24 @@ def _run_cli_killing_process_group(cmd, code, env, timeout):
 # outlives every call, so a backend swap (/browser connect|disconnect) that only changes the resolved
 # endpoint leaves later browser_exec calls in the old browser until these are stopped.
 _driven_daemons: set = set()
+# BU_NAME -> the task ids that drove it. A daemon lives as long as one of them is open: sessions on one
+# BU_NAME share it, and the session whose close removes the last driver stops it (stop_session_daemons).
+_daemon_drivers: dict[str, set[str]] = {}
 _driven_daemons_lock = threading.Lock()
 # Route cache key -> whether its last browser_exec ran on the hybrid local sidecar.
 _exec_route_is_sidecar: dict[str, bool] = {}
+
+
+def _reload_daemons(names) -> None:
+    """The harness's own identity-checked ``--reload`` for each BU_NAME; the next browser_exec respawns one
+    on the endpoint it resolves then."""
+    cmd = _find_cli() if names else None
+    if not cmd:
+        return
+    env = _base_subprocess_env()
+    for name in names:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _run_cli_killing_process_group([*cmd, "--reload"], "", {**env, "BU_NAME": name}, 15)
 
 
 def stop_harness_daemons() -> None:
@@ -681,13 +696,140 @@ def stop_harness_daemons() -> None:
     with _driven_daemons_lock:
         names = sorted(_driven_daemons)
         _driven_daemons.clear()
-    cmd = _find_cli() if names else None
-    if not cmd:
-        return
-    env = _base_subprocess_env()
+        _daemon_drivers.clear()
     for name in names:
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            _run_cli_killing_process_group([*cmd, "--reload"], "", {**env, "BU_NAME": name}, 15)
+        _unmark_daemon_user(name)  # this process no longer drives it, whoever else does
+    _reload_daemons(names)
+
+
+def release_harness_daemons() -> None:
+    """This process is going away (gateway shutdown, a worker's atexit): stop the harness daemons it drove,
+    except a daemon another live process still drives, in flight or idle (a finished cron worker must not
+    break the gateway's running call); the last process to leave stops it. An explicit backend swap still
+    stops unconditionally, through ``stop_harness_daemons``."""
+    with _driven_daemons_lock:
+        names = sorted(_driven_daemons)
+        _driven_daemons.clear()
+        _daemon_drivers.clear()
+    for name in names:
+        with _daemon_users_lock(name):
+            _unmark_daemon_user(name)
+            if not _other_live_users(name):
+                _reload_daemons([name])
+
+
+def stop_session_daemons(task_ids) -> None:
+    """A session ended for good: drop ``task_ids`` as drivers and stop each harness daemon left with none.
+    A daemon another open session of this process drove stays; per-turn cleanup never calls this, so a
+    daemon persists across the turns of an open session. A daemon another live process of this profile
+    (a cron worker, a second gateway) still drives stays too, in flight or idle: the last process to
+    close stops it (``_other_live_users``)."""
+    closed = {task for task in task_ids if task}
+    with _driven_daemons_lock:
+        candidates = sorted(name for name, drivers in _daemon_drivers.items() if drivers & closed)
+        for drivers in _daemon_drivers.values():
+            drivers -= closed
+    for name in candidates:
+        with _daemon_users_lock(name):  # the check and the reload are one step against a late user's marker
+            with _driven_daemons_lock:
+                if _daemon_drivers.get(name):
+                    continue  # another session of this process drove it since: it keeps the daemon
+                _daemon_drivers.pop(name, None)
+                _driven_daemons.discard(name)
+            _unmark_daemon_user(name)
+            if not _other_live_users(name):
+                _reload_daemons([name])
+
+
+# Processes drive one daemon from outside each other's sight (the default BU_NAME is shared: gateway
+# sessions, cron workers, other profiles of this user). While a process has a driver of a daemon it keeps a
+# marker ``<runtime dir>/bu-<BU_NAME>.users/<pid>`` holding its birth, beside the daemon's own pid file; a
+# stop takes the sibling flock, so a late user's marker lands before the check or after the reload (its
+# next call then respawns), never in between.
+_HARNESS_DIR_KEYS = ("BH_RUNTIME_DIR", "BH_TMP_DIR", "BH_RUNTIME_DIR_SHARED", "BH_HOME", "BROWSER_HARNESS_HOME",
+                     "XDG_CONFIG_HOME", "HOME")
+_daemon_dir_env: dict[str, dict] = {}  # BU_NAME -> the dir-relevant part of the env its calls ran with
+
+
+def _users_dir(name: str, env: Optional[dict] = None) -> Path:
+    """``bu-<name>.users`` next to where the harness publishes this daemon's pid file: the same derivation
+    as ``browser_harness._ipc`` / ``paths`` (BH_RUNTIME_DIR, else BH_TMP_DIR, else the harness home's
+    ``runtime``; a runtime dir that is not marked shared holds one unnamed daemon, stem ``bu``)."""
+    env = env if env is not None else _daemon_dir_env.get(name) or {}
+    isolated = env.get("BH_RUNTIME_DIR") or env.get("BH_TMP_DIR")
+    if isolated:
+        runtime = Path(isolated).expanduser()
+    else:
+        home = env.get("BH_HOME") or env.get("BROWSER_HARNESS_HOME")
+        base = (Path(home).expanduser() if home else
+                Path(env["XDG_CONFIG_HOME"]).expanduser() / "browser-harness" if env.get("XDG_CONFIG_HOME") else
+                Path(env.get("HOME") or Path.home()) / ".config" / "browser-harness")
+        runtime = base / "runtime"
+    stem = "bu" if isolated and env.get("BH_RUNTIME_DIR_SHARED") != "1" else f"bu-{name}"
+    return runtime / f"{stem}.users"
+
+
+@contextlib.contextmanager
+def _daemon_users_lock(name: str):
+    """Serialise the user markers and the stop check of one daemon across processes (best effort where
+    flock is missing or the dir is unwritable: the in-process drivers still hold)."""
+    handle = None
+    try:
+        users = _users_dir(name)
+        users.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(f"{users}.lock", "a+b")  # windows-footgun: ok — flock is posix only, guarded below
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+    except OSError:
+        if handle is not None:
+            handle.close()
+            handle = None
+    try:
+        yield
+    finally:
+        if handle is not None:
+            handle.close()  # closing releases the flock
+
+
+def _mark_daemon_user(name: str, env: dict) -> None:
+    """Record that this process drives ``name``'s daemon (idempotent): called before every call that uses it."""
+    _daemon_dir_env[name] = {key: env[key] for key in _HARNESS_DIR_KEYS if env.get(key)}
+    with _daemon_users_lock(name), contextlib.suppress(OSError, ImportError):
+        import psutil
+        users = _users_dir(name)
+        users.mkdir(parents=True, exist_ok=True)
+        (users / str(os.getpid())).write_text(repr(psutil.Process().create_time()), encoding="utf-8")
+
+
+def _unmark_daemon_user(name: str) -> None:
+    with contextlib.suppress(OSError):
+        (_users_dir(name) / str(os.getpid())).unlink(missing_ok=True)
+
+
+def _other_live_users(name: str) -> bool:
+    """Whether another live process still drives ``name``'s daemon. A marker of a dead process (or a reused
+    pid with another birth) is stale: removed, not counted. A marker that cannot be read counts as a user."""
+    try:
+        import psutil
+        entries = list(_users_dir(name).iterdir())
+    except (OSError, ImportError):
+        return False
+    for entry in entries:
+        if entry.name == str(os.getpid()):
+            continue
+        try:
+            pid, birth = int(entry.name), float(entry.read_text(encoding="utf-8-sig"))
+            proc = psutil.Process(pid)
+            if abs(proc.create_time() - birth) < 2.0 and proc.status() != psutil.STATUS_ZOMBIE:
+                return True
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            pass
+        except (psutil.Error, OSError, ValueError):
+            return True  # cannot prove it dead: keep the daemon
+        with contextlib.suppress(OSError):
+            entry.unlink()
+    return False
 
 
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
@@ -747,8 +889,11 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
     def dispatch() -> dict[str, Any]:
         _attach_vault_supervisor(env, task_id)
+        name = env.get("BU_NAME", "default")
         with _driven_daemons_lock:
-            _driven_daemons.add(env.get("BU_NAME", "default"))
+            _driven_daemons.add(name)
+            _daemon_drivers.setdefault(name, set()).add(task_id or "default")
+        _mark_daemon_user(name, env)  # outside the driver lock: a stop in another process holds this flock while it reloads
         try:
             return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
         except subprocess.TimeoutExpired:
