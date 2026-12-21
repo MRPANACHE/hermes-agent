@@ -36,6 +36,7 @@ from tools.file_tools_paths import (
 from tools.file_tools_write_guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
+    instruction_granted_path, instruction_grants,
     _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal)
 from tools.file_tools_read_tracking import (
     _bump_consecutive, _cap_read_tracker_data, _carry_full_write_baselines, _check_file_staleness,
@@ -816,7 +817,13 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
 
 def _resolve_or_none(filepath: str, task_id: str, *, entry: bool = False) -> str | None:
     """Task-resolved path string, or None when resolution fails for any reason.
-    ``entry``: keep a symlink in the last component (``_resolve_entry_for_task``)."""
+    ``entry``: keep a symlink in the last component (``_resolve_entry_for_task``).
+
+    A path the PR-working-copy allowance granted resolves to the path that was checked, not to a fresh
+    resolution: a swap after the check must not move the write."""
+    granted = instruction_granted_path(filepath, entry)
+    if granted:
+        return granted
     try:
         return str((_resolve_entry_for_task if entry else _resolve_path_for_task)(filepath, task_id))
     except Exception:
@@ -915,6 +922,7 @@ def _whole_file_rewrite_hint(task_id: str, resolved: str | None, new_content: st
     )
 
 
+@instruction_grants
 def write_file_tool(path: str, content: str, task_id: str = "default",
                     cross_profile: bool = False,
                     session_id: str | None = None) -> str:
@@ -1011,6 +1019,7 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
     return paths, content_paths, entry_paths
 
 
+@instruction_grants
 def patch_tool(mode: str = "replace", path: str | None = None, old_string: str | None = None,
                new_string: str | None = None, replace_all: bool = False, patch: str | None = None,
                task_id: str = "default", cross_profile: bool = False,

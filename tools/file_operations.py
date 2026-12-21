@@ -33,6 +33,15 @@ from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_I
 from tools.file_operations_search import SearchMixin
 from tools import file_operations_native as _native_io
 
+
+def _pinned_writes(path: str):
+    """The PR-working-copy module when it granted ``path`` in this tool call, else ``None``.
+
+    Looks the module up instead of importing it: a helper that never loaded granted nothing, and this must not
+    become a second way for the file tools to fail at import."""
+    module = sys.modules.get("tools.instruction_worktree_writes")
+    return module if module is not None and module.is_granted(path) else None
+
 logger = logging.getLogger(__name__)
 
 # Controller home; SearchMixin reads it (tests monkeypatch it here).
@@ -602,7 +611,14 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         arithmetic (zsh parses leading-zero constants as decimal), quoted so zsh
         doesn't =word-expand. ``trap ... EXIT`` removes the temp on every failure.
         The local POSIX backend does the same in-process (``tools.file_operations_native``).
+
+        A path the PR-working-copy allowance granted in this tool call is written PINNED instead, whichever
+        backend path would otherwise run (``tools.instruction_worktree_writes``).
         """
+        pinned = _pinned_writes(path)
+        if pinned is not None:
+            error = pinned.pinned_write(path, content.encode("utf-8", "surrogateescape"))
+            return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
         if self._native_read_enabled():
             error = _native_io.atomic_write(self._native_path(path), content.encode("utf-8", "surrogateescape"))
             return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
@@ -1324,6 +1340,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         denied = get_write_denied_error(path, verb="Delete", entry=True)
         if denied:
             return WriteResult(error=denied)
+        pinned = _pinned_writes(path)
+        if pinned is not None:
+            error = pinned.pinned_delete(path)
+            return WriteResult(error=f"Failed to delete {path}: {error}") if error else WriteResult()
         # Path baked in via repr() for shell-independent quoting; no
         # ``unlink(missing_ok=True)`` (a 3.7 remote interpreter lacks it).
         snippet = (
@@ -1363,6 +1383,12 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             denied = get_write_denied_error(p, verb="Move", entry=True)
             if denied:
                 return WriteResult(error=denied)
+        # One granted end is enough: the other end is then judged by the pinned move as well (it must lie in a
+        # PR working copy), so a destination that no gate looked at cannot carry the move out of it.
+        pinned = _pinned_writes(src) or _pinned_writes(dst)
+        if pinned is not None:
+            error = pinned.pinned_move(src, dst)
+            return WriteResult(error=f"Failed to move {src} -> {dst}: {error}") if error else WriteResult()
         result = self._exec(f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}")
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
