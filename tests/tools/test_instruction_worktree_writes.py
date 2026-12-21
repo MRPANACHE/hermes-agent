@@ -7,6 +7,7 @@ read from) keep the always-ask gate. Every "asks" case here is a way the allowan
 
 import json
 import os
+import shutil
 import subprocess
 
 import pytest
@@ -311,8 +312,6 @@ def test_patch_touching_a_worktree_and_a_live_file_is_refused_as_a_whole(unatten
 # The gate approves a path, the write happens later. Whatever the file or a directory above it is swapped for in
 # between (a symlink or hardlink to a live file), the write may only ever change the checked working copy.
 
-import shutil  # noqa: E402
-
 
 def _stat_all(*paths):
     return {str(p): (p.read_text(), p.stat().st_ino, p.stat().st_mtime_ns) for p in paths if p.exists()}
@@ -320,7 +319,7 @@ def _stat_all(*paths):
 
 def _run_after_the_gate(monkeypatch, action):
     """Run ``action`` once, right after the allowance gate answered and before the write resolves its path."""
-    import tools.file_tools as file_tools
+    from tools import file_tools
 
     real, done = file_tools._check_approval_required_write, []
 
@@ -402,7 +401,7 @@ FILE_OPS = {
 
 
 def _tools():
-    import tools.file_tools as file_tools
+    from tools import file_tools
 
     return file_tools
 
