@@ -15,6 +15,7 @@ import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from hermes_cli import process_identity
@@ -87,6 +88,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(browser_use_cli, "_route_exec_current", lambda e, *_a: (dict(e), None, False, 0))
     monkeypatch.setattr(browser_use_cli, "_driven_daemons", {})
     monkeypatch.setattr(browser_use_cli, "_daemon_drivers", {})
+    monkeypatch.setattr(browser_use_cli, "_left_daemons", {})
     monkeypatch.setattr(browser_use_cli, "_owned_daemon_groups", {})
     monkeypatch.setattr(browser_use_cli, "own_process_groups", lambda pgids: None)  # the supervisor is not under test
     monkeypatch.setattr(browser_use_cli, "register_child", lambda pid, purpose: None)
@@ -99,6 +101,7 @@ def harness(tmp_path, monkeypatch):
         spawned.append(pid)
         return pid
 
+    exec_as.env = env  # what the next spawned daemon inherits
     yield exec_as
     for pid in spawned:
         try:
@@ -114,7 +117,7 @@ def test_closing_the_session_stops_the_daemon_it_drove(harness):
     browser_use_cli.stop_session_daemons({"session-a"})
 
     wait_until(lambda: not _alive(pid), timeout=15, what="the closed session's daemon to stop")
-    assert browser_use_cli._driven_daemons == {} and browser_use_cli._daemon_drivers == {}
+    assert browser_use_cli._daemon_drivers == {}
 
 
 def test_a_daemon_another_open_session_drives_survives_until_its_last_driver_closes(harness):
@@ -204,27 +207,107 @@ def test_a_temporary_agent_on_the_live_session_id_never_stops_the_sessions_daemo
     wait_until(lambda: not _alive(pid), timeout=15, what="the live session's own close to stop its daemon")
 
 
-def test_a_daemon_another_install_spawned_is_never_reloaded_by_a_session_close(harness, monkeypatch):
+def _tag(install=None, spawner_pid=None, spawner_create=None):
+    """A HERMES_SPAWN value as another spawner would have stamped it."""
+    me = process_identity.parse_spawn_tag(process_identity.build_spawn_tag("browser-harness-daemon"))
+    create = me.spawner_create if spawner_create is None else spawner_create
+    return f"v1:{install or me.install}:{me.purpose}:{spawner_pid or me.spawner_pid}:{create:.3f}"
+
+
+@pytest.fixture
+def living_maker():
+    """Another live process of this install: the maker of a daemon we did not start."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], stdin=subprocess.DEVNULL)
+    yield proc, process_identity.process_birth(psutil.Process(proc.pid))
+    proc.kill()
+    proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("origin", ["untagged", "another install", "a living maker"])
+def test_a_session_close_leaves_a_daemon_that_is_not_ours_to_stop(harness, living_maker, origin):
     """Harness dirs are per profile and the default BU_NAME is shared: a session can drive a daemon a
-    CLI, a desktop app or another release started and still uses. Closing drops our record only."""
+    user's own CLI, another release or a still running sibling process started."""
+    maker, born = living_maker
+    if origin == "untagged":
+        harness.env.pop(process_identity.SPAWN_ENV_VAR)
+    else:
+        harness.env[process_identity.SPAWN_ENV_VAR] = (
+            _tag(install="0" * 12) if origin == "another install" else _tag(spawner_pid=maker.pid, spawner_create=born))
     pid = harness("session-a")
-    browser_use_cli._owned_daemon_groups.clear()  # not handed to our supervisor ...
-    monkeypatch.setattr(browser_use_cli, "spawned_by_this_process", lambda _pid: False)  # ... nor tagged ours
-    monkeypatch.setattr(browser_use_cli, "spawned_in_this_install", lambda _pid: False)  # ... nor by this install
+    browser_use_cli._owned_daemon_groups.clear()  # not handed to our supervisor
 
     browser_use_cli.stop_session_daemons({"session-a"})
 
     assert _alive(pid)
-    assert browser_use_cli._driven_daemons == {} and browser_use_cli._daemon_drivers == {}
+    assert browser_use_cli._daemon_drivers == {}
 
 
-def test_a_daemon_this_process_spawned_is_stopped_by_its_spawn_tag_alone(harness):
+@pytest.mark.parametrize("maker_fate", ["exited", "pid reused"])
+def test_a_session_close_stops_a_daemon_whose_maker_of_this_install_is_gone(harness, living_maker, maker_fate):
+    maker, born = living_maker
+    if maker_fate == "exited":
+        maker.kill()
+        maker.wait(timeout=10)
+    else:  # the pid answers again, but it is another process: born later than the tag says
+        born -= 1000
+    harness.env[process_identity.SPAWN_ENV_VAR] = _tag(spawner_pid=maker.pid, spawner_create=born)
     pid = harness("session-a")
-    browser_use_cli._owned_daemon_groups.clear()  # the tag in the daemon's environ still names this process
 
     browser_use_cli.stop_session_daemons({"session-a"})
 
-    wait_until(lambda: not _alive(pid), timeout=15, what="the daemon this process spawned to stop")
+    wait_until(lambda: not _alive(pid), timeout=15, what="the dead maker's daemon to stop")
+
+
+def test_a_process_exit_stops_its_own_daemon_and_leaves_a_living_siblings(harness, living_maker):
+    maker, born = living_maker
+    mine = harness("session-a")
+    harness.env[process_identity.SPAWN_ENV_VAR] = _tag(spawner_pid=maker.pid, spawner_create=born)
+    theirs = harness("session-b", session="sibling")
+
+    browser_use_cli.release_harness_daemons()
+
+    wait_until(lambda: not _alive(mine), timeout=15, what="our own daemon to stop at exit")
+    assert _alive(theirs)
+
+
+def test_a_backend_switch_stops_a_daemon_a_living_sibling_of_this_install_started(harness, living_maker):
+    """After /browser connect|disconnect no daemon may keep driving the old browser."""
+    maker, born = living_maker
+    harness.env[process_identity.SPAWN_ENV_VAR] = _tag(spawner_pid=maker.pid, spawner_create=born)
+    old = harness("session-a")
+    browser_use_cli._owned_daemon_groups.clear()
+
+    browser_use_cli.stop_harness_daemons()
+
+    wait_until(lambda: not _alive(old), timeout=15, what="the switched-away daemon to stop")
+    assert harness("session-a") != old
+
+
+def test_a_backend_switch_refuses_a_foreign_daemon_instead_of_driving_the_old_browser(harness):
+    """The harness reuses any live daemon whatever browser it is attached to, so one we may not stop
+    must not be driven again after a switch: browser_exec says so until it is gone."""
+    harness.env.pop(process_identity.SPAWN_ENV_VAR)
+    foreign = harness("session-a")
+    browser_use_cli._owned_daemon_groups.clear()
+
+    browser_use_cli.stop_harness_daemons()
+    refused = json.loads(browser_use_cli.browser_exec("print('hi')", task_id="session-a"))
+
+    assert _alive(foreign)
+    assert "left it running" in refused["error"], refused
+    assert harness("session-a", session="elsewhere") != foreign  # another name works
+
+    os.kill(foreign, 9)  # windows-footgun: ok — posix-marked test
+    wait_until(lambda: not _alive(foreign), timeout=15, what="the foreign daemon to be gone")
+    assert harness("session-a") != foreign
+
+
+def test_browser_harness_dirs_of_a_test_never_point_at_the_users_config(tmp_path_factory):
+    from tools.browser_harness_dirs import harness_pid_file
+
+    pid_file = harness_pid_file(browser_use_cli._base_subprocess_env())
+
+    assert pid_file.resolve().is_relative_to(tmp_path_factory.getbasetemp().resolve()), pid_file
 
 
 def test_a_session_that_starts_driving_the_daemon_meanwhile_keeps_it(harness, monkeypatch):
@@ -314,157 +397,3 @@ def test_a_killed_managed_worker_takes_its_daemon_with_it(tmp_path):
         if worker.poll() is None:
             worker.kill()
         worker.wait(timeout=10)
-
-
-# --- one daemon, two processes of one profile -------------------------------------------------------
-
-_PEER = textwrap.dedent('''
-    import json, os, sys
-    from tools import browser_use_cli
-    from hermes_cli import process_identity
-
-    root, runtime, cli = sys.argv[1:4]
-    os.environ.update(process_identity.spawn_env("browser-harness-daemon"))
-    env = dict(os.environ, BH_RUNTIME_DIR=runtime, BH_RUNTIME_DIR_SHARED="1", STANDIN_ROOT=root)
-    browser_use_cli._find_cli = lambda: [sys.executable, cli]
-    browser_use_cli._base_subprocess_env = lambda: dict(env)
-    browser_use_cli._route_exec_current = lambda e, *_a: (dict(e), None, False, 0)
-    browser_use_cli.own_process_groups = lambda pgids: None
-    browser_use_cli.register_child = lambda pid, purpose: None
-    print("ready", flush=True)
-    sys.stdin.readline()                      # the test says when to drive
-    result = json.loads(browser_use_cli.browser_exec("print('hi')", task_id="peer-session"))
-    print(json.dumps({"ok": result.get("success"), "out": result.get("output"), "err": result.get("stderr")}),
-          flush=True)
-    command = sys.stdin.readline().strip()    # the test says how to leave
-    if command == "exit":
-        browser_use_cli.release_harness_daemons()  # a clean process exit (gateway shutdown, a worker's atexit)
-    else:
-        browser_use_cli.stop_session_daemons({"peer-session"})
-    print("closed", flush=True)
-''')
-
-
-def _start_peer(tmp_path, harness_env):
-    """A second Hermes process of the same profile and install, on the harness the fixture set up."""
-    script = tmp_path / "peer.py"
-    script.write_text(_PEER, encoding="utf-8")
-    env = dict(os.environ, HERMES_HOME=str(tmp_path / "home"), PYTHONPATH=str(Path(__file__).resolve().parents[2]),
-               FAKE_HOLD_S=harness_env["hold"])
-    peer = subprocess.Popen([sys.executable, str(script), harness_env["root"], harness_env["runtime"], harness_env["cli"]],
-                            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    assert peer.stdout.readline().strip() == "ready"
-    return peer
-
-
-@pytest.fixture
-def shared_harness(harness, tmp_path, monkeypatch):
-    """The fixture's stand-in harness, plus a slow variant of its CLI for the other process's call."""
-    runtime = Path(browser_use_cli._base_subprocess_env()["BH_RUNTIME_DIR"])
-    root = browser_use_cli._base_subprocess_env()["STANDIN_ROOT"]
-    cli = browser_use_cli._find_cli()[1]
-    peers = []
-
-    def start(hold="0"):
-        peer = _start_peer(tmp_path, {"root": root, "runtime": str(runtime), "cli": cli, "hold": hold})
-        peers.append(peer)
-        return peer
-
-    yield start, runtime, harness
-    for peer in peers:
-        peer.kill()
-        peer.wait(timeout=10)
-
-
-def _tell(peer, line):
-    peer.stdin.write(line + "\n")
-    peer.stdin.flush()
-
-
-def _peer_says(peer, what):
-    line = peer.stdout.readline().strip()
-    assert line.startswith(what), line
-    return line
-
-
-def test_closing_one_session_never_breaks_a_call_in_flight_in_another_process(shared_harness):
-    """Two processes of one profile share the default daemon. This one closes its last session while the
-    other is mid-call on it: the daemon stays, the other's call returns, and the last to close stops it."""
-    start, runtime, exec_as = shared_harness
-    pid = exec_as("mine")  # this process starts and owns the daemon
-    peer = start(hold="4")
-    peer.stdin.write("go\n")
-    peer.stdin.flush()
-    wait_until(lambda: len(list((runtime / "bu-default.users").glob("*"))) == 2, timeout=15,
-               what="the other process to register as a user of the daemon")
-
-    browser_use_cli.stop_session_daemons({"mine"})  # while the other's call is in flight
-
-    answer = json.loads(_peer_says(peer, "{"))
-    assert answer["ok"] is True and answer["out"].strip() == str(pid), answer  # the call finished on the same daemon
-    assert _alive(pid)
-    peer.stdin.write("close\n")
-    peer.stdin.flush()
-    _peer_says(peer, "closed")
-    wait_until(lambda: not _alive(pid), timeout=15, what="the last process to close to stop the daemon")
-
-
-def test_an_idle_session_in_another_process_keeps_the_daemon_too(shared_harness):
-    start, _runtime, exec_as = shared_harness
-    pid = exec_as("mine")
-    peer = start(hold="0")
-    peer.stdin.write("go\n")
-    peer.stdin.flush()
-    _peer_says(peer, "{")  # its call is done; its session is open and idle
-
-    browser_use_cli.stop_session_daemons({"mine"})
-
-    assert _alive(pid)  # the other process's page state is not ours to drop
-    peer.stdin.write("close\n")
-    peer.stdin.flush()
-    _peer_says(peer, "closed")
-    wait_until(lambda: not _alive(pid), timeout=15, what="the other process, now the last, to stop the daemon")
-
-
-def test_a_dead_process_does_not_keep_a_daemon_alive(shared_harness):
-    start, runtime, exec_as = shared_harness
-    pid = exec_as("mine")
-    peer = start(hold="0")
-    peer.stdin.write("go\n")
-    peer.stdin.flush()
-    _peer_says(peer, "{")
-    peer.kill()  # SIGKILL: its marker stays behind
-    peer.wait(timeout=10)
-
-    browser_use_cli.stop_session_daemons({"mine"})
-
-    wait_until(lambda: not _alive(pid), timeout=15, what="a stale marker of a dead process to be ignored")
-    assert not list((runtime / "bu-default.users").glob("*"))
-
-
-def test_a_peer_that_exits_cleanly_never_breaks_this_process_call_in_flight(shared_harness, monkeypatch):
-    """The clean-exit path (cleanup_all_browsers -> release_harness_daemons) used to reload every daemon the
-    exiting process drove: a finished worker broke the gateway's running call. Now it leaves it."""
-    import threading
-    start, runtime, _exec_as = shared_harness
-    peer = start(hold="0")
-    _tell(peer, "go")
-    answer = json.loads(_peer_says(peer, "{"))  # the peer spawned the daemon and drove it
-    pid = int(answer["out"])
-    base_env = browser_use_cli._base_subprocess_env
-    monkeypatch.setattr(browser_use_cli, "_base_subprocess_env", lambda: {**base_env(), "FAKE_HOLD_S": "4"})
-    mine = {}
-    caller = threading.Thread(target=lambda: mine.update(result=json.loads(
-        browser_use_cli.browser_exec("print('hi')", task_id="mine"))))
-    caller.start()
-    wait_until(lambda: len(list((runtime / "bu-default.users").glob("*"))) == 2, timeout=15,
-               what="this process to register as a user of the daemon")
-
-    _tell(peer, "exit")  # the peer leaves while our call is in flight
-    _peer_says(peer, "closed")
-    caller.join(timeout=30)
-
-    assert mine["result"]["success"] is True and mine["result"]["output"].strip() == str(pid), mine
-    assert _alive(pid)
-    browser_use_cli.release_harness_daemons()  # now the last one out
-    wait_until(lambda: not _alive(pid), timeout=15, what="the last process to leave to stop the daemon")
