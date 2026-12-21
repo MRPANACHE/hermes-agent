@@ -601,6 +601,13 @@ def test_other_git_files_are_not_registration(world, path):
     assert iww.registration_write_reason(str(world["home"] / "tmp" / path)) is None
 
 
+def test_registration_rule_is_for_host_paths_only(world, monkeypatch):
+    """A container, ssh or hosted path is no host path (and may not even resolve here): nothing to protect."""
+    path = "~/.git/worktrees/x/gitdir"
+    monkeypatch.setattr("tools.file_tools_paths._terminal_env_type_for_task", lambda task_id="default": "docker")
+    assert iww.registration_write_reason(path) is None
+
+
 def test_registration_spelled_through_a_symlink_asks(world):
     wt = _worktree(world)
     os.symlink(world["main"] / ".git", wt / "meta")
