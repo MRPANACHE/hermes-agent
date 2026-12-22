@@ -12,7 +12,8 @@ def worker_argv(task, profile_arg, hermes_home):
     with (dispatch._worker_profile_scope(hermes_home) if hermes_home else contextlib.nullcontext()):
         transport = load_config().get("kanban", {}).get("worker_transport", "gateway")
     if transport == "gateway":
-        return [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+        # -P: cwd is the task workspace; a Hermes worktree there must not shadow the pinned tree.
+        return [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
     if transport != "cli":
         raise ValueError("kanban.worker_transport must be 'gateway' or 'cli'")
     # This is a configured launch route, never an RPC-error fallback. An owner may have
@@ -36,10 +37,10 @@ def worker_argv(task, profile_arg, hermes_home):
 def pin_worker_tree(env, command):
     # Module workers use the dispatcher's install. A CLI launcher owns its own release
     # selection and must not import the new dispatcher's tree into an older runtime.
-    if command in ([sys.executable, "-m", "hermes_cli.kanban_worker_client"],
+    if command in ([sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"],
                    [sys.executable, "-P", "-m", "hermes_cli.kanban_command_worker"]):
         from pathlib import Path
         from hermes_cli._startup_fast import project_root_str
-        from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
-        return pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
+        from cron.scheduler_worker_env import anchor_pythonpath, pin_hermes_tree_on_pythonpath
+        return anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
     return env

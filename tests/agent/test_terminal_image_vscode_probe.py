@@ -2,9 +2,10 @@
 
 The far end of the PTY plays the terminal: it answers the probe the way VS Code's xterm.js was
 measured to answer with ``terminal.integrated.enableImages`` on (sixel reply + DA1) and off
-(DA1 only), optionally late, then types ``hi``. After the probe the child reads its tty and feeds
-it to prompt_toolkit's parser with the CLI's input tables, as the prompt would: ``typed`` is what
-would land in the user's prompt.
+(DA1 only), optionally late, then types ``hi`` once the probe has returned (the probe restores the
+tty with TCSAFLUSH, which drops input still pending, so keys typed during it are not the claim).
+After the probe the child reads its tty and feeds it to prompt_toolkit's parser with the CLI's input
+tables, as the prompt would: ``typed`` is what would land in the user's prompt.
 """
 
 from __future__ import annotations
@@ -32,9 +33,9 @@ _CHILD = textwrap.dedent("""
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     tty.setcbreak(fd)
-    print("PROMPT_READY", flush=True)
+    print("PROBED", flush=True)
     leaked = b""
-    while b"hi" not in leaked and select.select([fd], [], [], 15)[0]:
+    while not leaked.endswith(b"hi") and select.select([fd], [], [], 15)[0]:
         leaked += os.read(fd, 256)
     termios.tcsetattr(fd, termios.TCSADRAIN, old)
     install_ignored_terminal_sequences()
@@ -76,8 +77,8 @@ def _run(reply: bytes, delay: float) -> str:
                 time.sleep(delay)  # health: allow HX013 -- the late reply IS the scenario under test
                 os.write(master, reply)
                 answered = True
-            if answered and not typed and b"PROMPT_READY" in out:
-                os.write(master, b"hi")
+            if answered and not typed and b"PROBED" in out:
+                os.write(master, b"hi")  # the user's keys, after the reply and the probe
                 typed = True
     finally:
         os.close(master)

@@ -2,9 +2,11 @@
 
 Vitest writes per-file durations to ``node_modules/.vite/vitest`` and runs the
 longest files first next time. js-tests.yml caches the installed node_modules
-trees, so the run that misses the cache saves its history and every later hit
-replays that order: the slowest jsdom suites start cold together and push light
-files past their 15s timeout (main went red from run 41717106556 on).
+trees; trees saved after the checks carried one run's history, and every later
+hit replayed that order: the slowest jsdom suites started cold together and
+pushed light files past their 15s timeout (main went red from run 41717106556
+on). The tree is now saved before the checks; this drop covers trees saved
+earlier.
 """
 from __future__ import annotations
 
@@ -35,7 +37,7 @@ def test_restored_trees_lose_their_vitest_history_before_any_check(tmp_path):
     steps = _steps()
     names = [step.get("name") for step in steps]
     drop = names.index("Drop vitest run history from the restored tree")
-    assert names.index("Restore node_modules") < drop < names.index("Run the native workspace check")
+    assert names.index("Restore node_modules") < drop < names.index("Run all workspace checks")
 
     trees = [_concrete(pattern) for pattern in _cached_trees(steps)]
     for tree in trees:

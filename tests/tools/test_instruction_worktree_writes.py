@@ -313,7 +313,7 @@ def test_unreadable_live_source_list_turns_the_allowance_off(world, break_list):
 
 def test_non_local_backend_asks(world, monkeypatch):
     wt = _worktree(world)
-    monkeypatch.setattr("tools.file_tools_paths._terminal_env_type_for_task", lambda task_id="default": "docker")
+    monkeypatch.setattr("terminal_backends.workspace_paths._terminal_env_type_for_task", lambda task_id="default": "docker")
     assert not _allowed(wt / "AGENTS.md")
 
 
@@ -333,7 +333,7 @@ def test_environment_cannot_move_the_boundary(world, monkeypatch):
 @pytest.fixture
 def unattended(world, monkeypatch):
     """A one-shot session: nobody can answer an approval prompt."""
-    import tools.file_tools_write_guards as guards
+    from tools.builtin.files import guards
     from tools.terminal_tool import set_approval_callback
 
     monkeypatch.setattr(guards, "_protected_instruction_config", lambda: (True, []))
@@ -343,7 +343,7 @@ def unattended(world, monkeypatch):
 
 
 def test_unattended_write_into_a_worktree_goes_through(unattended):
-    from tools.file_tools import write_file_tool
+    from tools.builtin.files.tool import write_file_tool
 
     target = _worktree(unattended) / "deploy" / "SOUL.md"
     result = json.loads(write_file_tool(str(target), "changed for a PR\n"))
@@ -352,7 +352,7 @@ def test_unattended_write_into_a_worktree_goes_through(unattended):
 
 
 def test_unattended_write_to_live_files_is_refused_and_leaves_them_alone(unattended):
-    from tools.file_tools import write_file_tool
+    from tools.builtin.files.tool import write_file_tool
 
     # (A profile home's own SOUL.md is judged by the release's existing home rules, not by this module;
     # test_live_profile_soul_asks covers what this module says about it.)
@@ -364,7 +364,7 @@ def test_unattended_write_to_live_files_is_refused_and_leaves_them_alone(unatten
 
 
 def test_patch_touching_a_worktree_and_a_live_file_is_refused_as_a_whole(unattended):
-    from tools.file_tools import patch_tool
+    from tools.builtin.files.tool import patch_tool
 
     wt_file = _worktree(unattended) / "AGENTS.md"
     live = unattended["home"] / "CLAUDE.md"
@@ -387,7 +387,7 @@ def _stat_all(*paths):
 
 def _run_after_the_gate(monkeypatch, action):
     """Run ``action`` once, right after the allowance gate answered and before the write resolves its path."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
 
     real, done = file_tools._check_approval_required_write, []
 
@@ -469,7 +469,7 @@ FILE_OPS = {
 
 
 def _tools():
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
 
     return file_tools
 
@@ -596,7 +596,7 @@ def test_a_granted_path_is_never_written_unpinned_when_the_directory_is_a_symlin
 
 def test_the_gate_itself_lets_a_worktree_through_and_asks_for_the_rest(unattended):
     """The gate (``_check_protected_instruction_write``), not only the helper: what it passes and what it asks."""
-    import tools.file_tools_write_guards as guards
+    from tools.builtin.files import guards
 
     wt = _worktree(unattended)
     live = unattended["home"] / "CLAUDE.md"
@@ -620,7 +620,7 @@ def proof_profile(world):
 
 
 def test_planted_git_directory_in_a_profile_in_scratch_asks(unattended, proof_profile):
-    from tools.file_tools import write_file_tool
+    from tools.builtin.files.tool import write_file_tool
 
     for planted in (".git/HEAD", ".git/objects/x"):
         write_file_tool(str(proof_profile / planted), "ref: refs/heads/x\n" if planted.endswith("HEAD") else "")
@@ -631,7 +631,7 @@ def test_planted_git_directory_in_a_profile_in_scratch_asks(unattended, proof_pr
 
 
 def test_planted_registration_through_the_file_tools_asks_and_is_not_written(unattended, proof_profile):
-    from tools.file_tools import patch_tool, write_file_tool
+    from tools.builtin.files.tool import patch_tool, write_file_tool
 
     main = unattended["main"]
     wt = _worktree(unattended)
@@ -672,7 +672,7 @@ def test_other_git_files_are_not_registration(world, path):
 def test_registration_rule_is_for_host_paths_only(world, monkeypatch):
     """A container, ssh or hosted path is no host path (and may not even resolve here): nothing to protect."""
     path = "~/.git/worktrees/x/gitdir"
-    monkeypatch.setattr("tools.file_tools_paths._terminal_env_type_for_task", lambda task_id="default": "docker")
+    monkeypatch.setattr("terminal_backends.workspace_paths._terminal_env_type_for_task", lambda task_id="default": "docker")
     assert iww.registration_write_reason(path) is None
 
 
@@ -762,7 +762,7 @@ def _link(link, target):
 
 @pytest.mark.parametrize("place", sorted(LIVE_LINKS))
 def test_the_real_target_of_a_live_instruction_asks(unattended, place):
-    from tools.file_tools import write_file_tool
+    from tools.builtin.files.tool import write_file_tool
 
     wt = _worktree(unattended)
     link = LIVE_LINKS[place](unattended)
@@ -786,7 +786,7 @@ def test_a_nested_profile_directory_linked_into_a_worktree_asks(world, exists):
 
 
 def test_an_extra_protected_pattern_counts_as_a_live_instruction(unattended, monkeypatch):
-    import tools.file_tools_write_guards as guards
+    from tools.builtin.files import guards
 
     monkeypatch.setattr(guards, "_protected_instruction_config", lambda: (True, ["*.prompt.md"]))
     wt = _worktree(unattended)
@@ -807,7 +807,7 @@ def test_a_home_link_that_is_not_an_instruction_file_leaves_scratch_free(world):
 @pytest.fixture
 def approvals(unattended, monkeypatch):
     """Records every approval question; ``answer`` is what the gate returns (``None``: approved)."""
-    import tools.file_tools_write_guards as guards
+    from tools.builtin.files import guards
 
     state = {"asked": [], "answer": None}
 
@@ -876,7 +876,7 @@ def test_helper_that_does_not_load_only_ends_the_allowance(unattended, monkeypat
     import importlib
     import sys
 
-    import tools.file_tools_write_guards as guards
+    from tools.builtin.files import guards
 
     wt = _worktree(unattended)
     monkeypatch.setitem(sys.modules, "tools.instruction_worktree_writes", None)  # an import of it now fails
@@ -888,7 +888,7 @@ def test_helper_that_does_not_load_only_ends_the_allowance(unattended, monkeypat
         assert guards.registration_write_reason(str(wt / ".git")) is None
         with guards._instruction_grant_scope():
             assert guards.instruction_granted_path(str(wt / "AGENTS.md")) is None
-        monkeypatch.setattr("tools.file_tools._check_protected_instruction_write", guards._check_protected_instruction_write)
+        monkeypatch.setattr("tools.builtin.files.tool._check_protected_instruction_write", guards._check_protected_instruction_write)
         result = json.loads(_tools().write_file_tool(str(wt / "AGENTS.md"), "x\n"))
         assert "no interactive user or gateway is present" in result["error"]
     finally:

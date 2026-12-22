@@ -80,7 +80,7 @@ def _force_exit(exit_code: int) -> None:
                      "%d. Blocking exit:\n%s", EXIT_GRACE_SECONDS, exit_code, _exit_blockers())
     with contextlib.suppress(Exception):
         # os._exit skips their cleanup; they run in their own process group and would linger.
-        from tools.environments.base import kill_live_foreground_processes
+        from terminal_backends.environment_foreground import kill_live_foreground_processes
         kill_live_foreground_processes(now=True)
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(Exception):

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import goals, kanban_db as kb
+from hermes_cli.goals import kanban_loop
 from tools import kanban_tools as kt
 from tools.registry import registry
 
@@ -93,7 +94,7 @@ def test_same_native_loop_executes_remaining_work_and_finishes_same_run(worker, 
     result_path = tmp_path / "executed-result.json"
     payload = tmp_path / "draft-payload.bin"
     payload.write_bytes(b"isolated scoped draft payload\n")
-    monkeypatch.setattr(goals, "judge_goal", lambda *a, **kw: ("continue", "current objective unmet", False, None, False))
+    monkeypatch.setattr(kanban_loop, "judge_goal", lambda *a, **kw: ("continue", "current objective unmet", False, None, False))
 
     def turn(prompt):
         prompts.append(prompt)
@@ -157,7 +158,7 @@ def test_budget_stops_same_task_without_followup(worker, monkeypatch):
     tid, run_id, _ = worker
     initial = complete({"objective_complete": False, "acceptance": {"complete": True}})
     assert initial.get("error")
-    monkeypatch.setattr(goals, "judge_goal", lambda *a, **kw: ("continue", "unmet", False, None, False))
+    monkeypatch.setattr(kanban_loop, "judge_goal", lambda *a, **kw: ("continue", "unmet", False, None, False))
     reasons = []
     def block(reason):
         reasons.append(reason)

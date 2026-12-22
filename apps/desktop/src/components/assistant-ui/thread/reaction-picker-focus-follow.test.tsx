@@ -65,6 +65,10 @@ describe('assistant reaction picker', () => {
     const picker = screen.getByRole('dialog')
     const restoreFocus = vi.fn()
     picker.addEventListener('focusScope.autoFocusOnUnmount', restoreFocus, { once: true })
-    onTestFinished(() => expect(restoreFocus).toHaveBeenCalledTimes(1))
+    onTestFinished(async () => {
+      // Radix hands focus back from a zero-delay timer scheduled at unmount; let it fire first.
+      await new Promise<void>(resolve => setTimeout(resolve, 0))
+      expect(restoreFocus).toHaveBeenCalledTimes(1)
+    })
   })
 })
