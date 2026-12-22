@@ -9,6 +9,9 @@ class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
 
 
+CRON_SUBMIT_RPC_TIMEOUT_S = 240
+
+
 def journal_path(job_id, request_id):
     from hermes_constants import get_hermes_home
     key = hashlib.sha256(json.dumps([job_id, request_id]).encode()).hexdigest()
@@ -132,7 +135,10 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
 
     async def remote():
         async with connect_gateway(wait_for_drain=True) as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+            return await observe(lambda op, data: client.rpc(
+                'cron.' + op,
+                _timeout=CRON_SUBMIT_RPC_TIMEOUT_S if op == 'submit' else None,
+                **data))
 
     try:
         if owner is not None:
