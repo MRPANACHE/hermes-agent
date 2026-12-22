@@ -134,7 +134,7 @@ def test_a_daemon_another_open_session_drives_survives_until_its_last_driver_clo
 
 def test_per_turn_browser_cleanup_leaves_the_daemon_of_an_open_session(harness):
     """cleanup_browser runs at the end of every turn (non-headed mode); the session goes on."""
-    from tools.browser_session_lifecycle import cleanup_browser
+    from browser.session_lifecycle import cleanup_browser
     pid = harness("session-a")
 
     cleanup_browser("session-a")

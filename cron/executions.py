@@ -44,6 +44,12 @@ _STATUS_CHECK = "('claimed','running','completed','failed','unknown','cancelled'
 # Outcomes the attempt's own firer booked: receipt recovery, the external-worker waiter and the
 # dead-owner sweep must treat these as final, never replay or re-book them.
 FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled"})
+# Every write on this file waits out another writer this long before raising ``database is
+# locked``. The gateway and each restart-safe worker share the file, and a burst of synchronous
+# commits can hold the lock past ``open_db``'s 5 s default: the dispatch receipt then failed (the
+# occurrence was not run that tick) and a finished run's receipt was booked ``failed``. One
+# adoption grace, so gateway writes get the same budget as the worker's adoption retry.
+LEDGER_BUSY_TIMEOUT_MS = int(HANDOFF_ADOPTION_GRACE_SECONDS * 1000)
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
 _store_override: ContextVar[Optional[Path]] = ContextVar("cron_execution_store", default=None)
@@ -60,7 +66,8 @@ def _connect() -> sqlite3.Connection:
 
     path = _store_override.get() or EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
     _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
+    return open_db(path, db_label="cron/executions.db", busy_timeout_ms=LEDGER_BUSY_TIMEOUT_MS,
+                   synchronous_full=True, initialize=_initialize_schema)
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
@@ -182,7 +189,7 @@ def recovery_job_scope(job):
                "last_failure", "last_fire_error", "last_dispatch", "pending_slot",
                "_scheduled_instant", "unreachable_retry", "quota_hold_until",
                "quota_hold_cron_expr", "preflight_alerted", "last_delivery_queued",
-               "_preserve_next_run_at", "_scheduled_recovery_prompt"}
+               "_preserve_next_run_at", "_scheduled_recovery_prompt", "canonical_completions", "last_run_silent"}
     scope = {k: v for k, v in job.items() if k not in mutable}
     if isinstance(scope.get("repeat"), dict):
         scope["repeat"] = {k: v for k, v in scope["repeat"].items() if k != "completed"}
@@ -628,8 +635,9 @@ def create_execution(
              recovery_expires_at, recovery_scope_hash),
         )
         record = _fetch(conn, execution_id)
+    assert record is not None
     _emit_execution_state(record)
-    return record  # type: ignore[return-value]
+    return record
 
 
 def set_execution_occurrence(execution_id: str, instant: Optional[str]) -> None:
