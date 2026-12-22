@@ -670,6 +670,136 @@ def test_directory_of_a_running_service_without_a_worktree_asks(world):
     assert not _allowed(service / "SOUL.md")
 
 
+# ── a working-copy file that is the real target of a live instruction ────────────────────────────
+
+LIVE_LINKS = {
+    "own-profile": lambda w: w["profile"] / "SOUL.md",
+    "other-profile": lambda w: w["root"] / "profiles" / "felix" / "SOUL.md",
+    "nested-profile": lambda w: w["root"] / "profiles" / "noor" / "profiles" / "x" / "SOUL.md",
+    "hermes-root": lambda w: w["root"] / "SOUL.md",
+    "main-checkout": lambda w: w["main"] / "AGENTS.md",
+    "unlisted-checkout": lambda w: w["home"] / "server-infra" / "AGENTS.md",
+    "checkout-dot-claude": lambda w: w["main"] / ".claude" / "CLAUDE.md",
+    "account-home": lambda w: w["home"] / "CLAUDE.md",
+    "account-claude": lambda w: w["home"] / ".claude" / "CLAUDE.md",
+    "account-codex": lambda w: w["home"] / ".codex" / "AGENTS.md",
+}
+
+
+def _link(link, target):
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.unlink(missing_ok=True)
+    os.symlink(target, link)
+
+
+@pytest.mark.parametrize("place", sorted(LIVE_LINKS))
+def test_the_real_target_of_a_live_instruction_asks(unattended, place):
+    from tools.file_tools import write_file_tool
+
+    wt = _worktree(unattended)
+    link = LIVE_LINKS[place](unattended)
+    target = wt / "linked" / link.name
+    target.parent.mkdir()
+    target.write_text("was\n")
+    _link(link, target)
+    assert not _allowed(target)
+    assert json.loads(write_file_tool(str(target), "changed\n")).get("error")
+    assert link.read_text() == "was\n"
+    assert _allowed(wt / "SOUL.md")  # the rest of the working copy stays free
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["present", "dangling"])
+def test_a_nested_profile_directory_linked_into_a_worktree_asks(world, exists):
+    wt = _worktree(world)
+    if exists:
+        (wt / "nested").mkdir()
+    _link(world["root"] / "profiles" / "noor" / "profiles" / "x", wt / "nested")
+    assert not _allowed(wt / "nested" / "SOUL.md")
+
+
+def test_an_extra_protected_pattern_counts_as_a_live_instruction(unattended, monkeypatch):
+    import tools.file_tools_write_guards as guards
+
+    monkeypatch.setattr(guards, "_protected_instruction_config", lambda: (True, ["*.prompt.md"]))
+    wt = _worktree(unattended)
+    _link(unattended["home"] / "system.prompt.md", wt / "system.prompt.md")
+    assert not _allowed(wt / "system.prompt.md")
+
+
+def test_a_home_link_that_is_not_an_instruction_file_leaves_scratch_free(world):
+    wt = _worktree(world)
+    os.symlink(wt, world["home"] / "runner")
+    os.symlink(wt, world["home"] / "tmp" / "CLAUDE.md")
+    assert _allowed(wt / "deploy" / "SOUL.md")
+
+
+# ── moves across the working-copy boundary ──────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def approvals(unattended, monkeypatch):
+    """Records every approval question; ``answer`` is what the gate returns (``None``: approved)."""
+    import tools.file_tools_write_guards as guards
+
+    state = {"asked": [], "answer": None}
+
+    def ask(reasons, task_id="default"):
+        state["asked"].append(list(reasons))
+        return state["answer"]
+
+    monkeypatch.setattr(guards, "_request_protected_instruction_approval", ask)
+    state["world"] = unattended
+    return state
+
+
+def _crossing(world, wt, direction):
+    outside = world["home"].parent / "outside"
+    outside.mkdir()
+    if direction == "out":
+        return wt / "AGENTS.md", outside / "draft.md"
+    (outside / "draft.md").write_text("draft\n")
+    return outside / "draft.md", wt / "CLAUDE.md"
+
+
+@pytest.mark.parametrize("direction", ["out", "in"])
+def test_a_move_across_the_boundary_asks_and_succeeds_once_approved(approvals, direction):
+    wt = _worktree(approvals["world"])
+    src, dst = _crossing(approvals["world"], wt, direction)
+    before = src.read_text()
+    result = _with_file_tools(_tools().patch_tool, mode="patch", patch=_v4a(f"*** Move File: {src} -> {dst}\n"))
+    assert not result.get("error"), result
+    assert len(approvals["asked"]) == 1
+    assert dst.read_text() == before and not src.exists()
+
+
+@pytest.mark.parametrize("direction", ["out", "in"])
+def test_a_patch_with_a_refused_move_applies_none_of_its_steps(approvals, direction):
+    wt = _worktree(approvals["world"])
+    src, dst = _crossing(approvals["world"], wt, direction)
+    approvals["answer"] = "BLOCKED: was denied by the user."
+    body = f"*** Add File: {wt}/new/SOUL.md\n+first step\n*** Move File: {src} -> {dst}\n"
+    result = _with_file_tools(_tools().patch_tool, mode="patch", patch=_v4a(body))
+    assert "denied" in result["error"]
+    assert src.exists() and not dst.exists() and not (wt / "new").exists()
+
+
+def test_a_move_inside_the_working_copy_does_not_ask(approvals):
+    wt = _worktree(approvals["world"])
+    result = _with_file_tools(_tools().patch_tool, mode="patch",
+                              patch=_v4a(f"*** Move File: {wt}/AGENTS.md -> {wt}/notes.md\n"))
+    assert not result.get("error"), result
+    assert not approvals["asked"] and (wt / "notes.md").exists()
+
+
+def test_a_failed_move_names_its_real_cause(approvals):
+    wt = _worktree(approvals["world"])
+    result = _with_file_tools(_tools().patch_tool, mode="patch",
+                              patch=_v4a(f"*** Move File: {wt}/AGENTS.md -> {wt}/absent/notes.md\n"))
+    assert "does not exist" in result["error"], result
+    assert "changed after" not in result["error"]
+    assert (wt / "AGENTS.md").exists()
+
+
 # ── the helper module cannot load ───────────────────────────────────────────────────────────────
 
 

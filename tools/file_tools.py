@@ -776,7 +776,7 @@ def _resolve_or_none(filepath: str, task_id: str, *, entry: bool = False) -> str
 
 
 def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: str,
-                          cross_profile: bool) -> str | None:
+                          cross_profile: bool, moves: tuple[tuple[str, str], ...] = ()) -> str | None:
     """Run the shared write/patch guards in order; return the first error string.
 
     Order matters: hard denies (sensitive path, mirror) and the corruption
@@ -792,7 +792,7 @@ def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: s
         err = _check_binary_document_write(p, task_id)
         if err:
             return err
-    return (_check_protected_instruction_write(paths, task_id)
+    return (_check_protected_instruction_write(paths, task_id, moves)
             or _check_approval_required_write(paths, task_id))
 
 
@@ -977,6 +977,7 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
     _paths_to_check = [path] if path else []
     _content_write_paths = list(_paths_to_check)
     _entry_paths: list[str] = []
+    _moves: tuple[tuple[str, str], ...] = ()
     if mode == "patch" and patch:
         collected = _collect_v4a_header_paths(patch)
         if isinstance(collected, str):
@@ -984,7 +985,8 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
         _paths_to_check += collected[0]
         _content_write_paths += collected[1]
         _entry_paths = collected[2]
-    precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile)
+        _moves = tuple((m.group(2).strip(), m.group(3).strip()) for m in _V4A_MOVE_HEADER_RE.finditer(patch))
+    precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile, _moves)
     if precheck_err:
         return tool_error(precheck_err)
     try:

@@ -1369,9 +1369,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             denied = get_write_denied_error(p, verb="Move", entry=True)
             if denied:
                 return WriteResult(error=denied)
-        # One granted end is enough: the other end is then judged by the pinned move as well (it must lie in a
-        # PR working copy), so a destination that no gate looked at cannot carry the move out of it.
-        pinned = _pinned_writes(src) or _pinned_writes(dst)
+        # The gate grants both ends of a move inside PR working copies; a move across that boundary was approved
+        # as a whole and runs as an ordinary ``mv`` (which also crosses filesystems).
+        pinned = _pinned_writes(src) and _pinned_writes(dst)
         if pinned is not None:
             error = pinned.pinned_move(src, dst)
             return WriteResult(error=f"Failed to move {src} -> {dst}: {error}") if error else WriteResult()
