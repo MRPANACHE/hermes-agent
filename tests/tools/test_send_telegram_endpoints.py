@@ -9,7 +9,7 @@ pytest.importorskip("telegram")
 import telegram.ext  # Import subclasses before replacing their Bot base.
 
 from gateway.config import GatewayConfig, Platform
-from tools.send_message_tool import _send_to_platform
+from gateway.outbound.send import _send_to_platform
 
 
 @pytest.mark.parametrize("extra,expected", [
@@ -35,12 +35,12 @@ def test_profile_endpoints_reach_standalone_bot(extra, expected, proxy, route):
         if route == "tool":
             result = asyncio.run(_send_to_platform(Platform.TELEGRAM, pconfig, "12345", "hello"))
         else:
-            from plugins.platforms.telegram.adapter import _standalone_send
-            result = asyncio.run(_standalone_send(pconfig, "12345", "hello"))
+            from plugins.platforms.telegram.standalone import standalone_send
+            result = asyncio.run(standalone_send(pconfig, "12345", "hello"))
     assert "error" not in result, result
     kwargs = dict(constructor.call_args.kwargs)
     assert kwargs.pop("token") == "123:test"
-    if proxy and proxy != "broken":
+    if proxy != "broken":  # the shared builder passes its own request objects, proxy or not
         kwargs.pop("request")
         kwargs.pop("get_updates_request")
     assert kwargs == expected
