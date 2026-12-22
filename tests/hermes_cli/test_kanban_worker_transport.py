@@ -12,7 +12,7 @@ from tests.hermes_cli.test_kanban_worker_command import _make_task, spawn_env, _
 @pytest.fixture(autouse=True)
 def no_install_probe(monkeypatch):
     # This suite exercises transport selection, not PM installation discovery.
-    monkeypatch.setattr("tools.environments.local._resolve_hermes_bin_dir", lambda: None)
+    monkeypatch.setattr("terminal_backends.local._resolve_hermes_bin_dir", lambda: None)
 
 
 def test_legacy_profile_uses_its_cli_with_all_task_options(spawn_env, monkeypatch):
@@ -49,7 +49,7 @@ def test_dispatcher_cli_setting_does_not_override_assignee_default(spawn_env, mo
     _write_profile(root, "engine", "{}\n")
     monkeypatch.setattr(Path, "home", lambda: root.parent)
     dispatch._default_spawn(_make_task(), str(workspace))
-    assert captured["cmd"] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    assert captured["cmd"] == [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
 def test_invalid_transport_refuses_before_start(spawn_env, monkeypatch):

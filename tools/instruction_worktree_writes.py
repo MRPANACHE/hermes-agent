@@ -3,7 +3,7 @@
 Operator decision 2026-11-23 (standing): an agent may change instruction files (AGENTS.md, SOUL.md,
 CLAUDE.md, ...) in a repo working copy to make a PR, without approval per write. The change still goes
 through PR, CI, review and the repo's own rollout. The LIVE instructions stay behind the approval gate in
-``file_tools_write_guards``: profile homes, the account's own instruction files, and the main checkouts
+``tools.builtin.files.guards``: profile homes, the account's own instruction files, and the main checkouts
 that agents read their instructions from.
 
 ``pr_worktree_write_allowed`` answers one question for ONE path: may the gate skip its approval prompt?
@@ -184,7 +184,7 @@ def _profile_trees(homes: set[str]) -> list[str]:
 def _named_targets(place: str) -> set[str]:
     """Where links under the usual spellings of the protected names in ``place`` lead, without listing it; a
     plain file there is covered by the directory itself. No access is no error."""
-    from tools.file_tools_write_guards import _PROTECTED_INSTRUCTION_BASENAMES
+    from tools.builtin.files.guards import _PROTECTED_INSTRUCTION_BASENAMES
 
     names = set()
     for name in _PROTECTED_INSTRUCTION_BASENAMES:
@@ -200,7 +200,7 @@ def _instruction_targets(workspaces: list[str], homes: set[str]) -> set[str]:
 
     Lists those directories only, no trees, so a write stays quick. An unreadable live directory raises (the
     caller then asks); a subdirectory of a home that cannot be listed is looked up by name."""
-    from tools.file_tools_write_guards import _PROTECTED_INSTRUCTION_BASENAMES, _protected_instruction_config
+    from tools.builtin.files.guards import _PROTECTED_INSTRUCTION_BASENAMES, _protected_instruction_config
 
     patterns = [pattern.lower() for pattern in _protected_instruction_config()[1]]
     targets: set[str] = set()
@@ -318,13 +318,13 @@ def registration_write_reason(filepath: str, task_id: str = "default") -> str | 
     forge that proof, so such a write ALWAYS asks, however the path is spelled (as written, resolved, or as a
     directory entry) and whichever operation (write, patch, V4A Add/Update/Delete/Move endpoint) names it.
     A local path that cannot be resolved asks as well. Non-local backends have nothing to protect here: ``None``."""
-    from tools.file_tools_paths import (
+    from terminal_backends.workspace_paths import (
         _expand_tilde, _resolve_base_dir, _resolve_entry_for_task, _resolve_path_for_task, _terminal_env_type_for_task)
 
     try:
         if _terminal_env_type_for_task(task_id) != "local":
             return None  # a container, ssh or hosted path is no host path: the allowance never applies there
-        from tools.environments.sandbox_scope import hosted_scope
+        from terminal_backends.hosted_scope import hosted_scope
 
         if hosted_scope() is not None:
             return None
@@ -423,7 +423,7 @@ def is_granted(path: str) -> bool:
 
 
 def _allowed(filepath: str, task_id: str) -> bool:
-    from tools.file_tools_paths import (
+    from terminal_backends.workspace_paths import (
         _expand_tilde, _resolve_base_dir, _resolve_entry_for_task, _resolve_path_for_task,
         _terminal_env_type_for_task)
 
@@ -432,7 +432,7 @@ def _allowed(filepath: str, task_id: str) -> bool:
     if _terminal_env_type_for_task(task_id) != "local":
         return False
     try:
-        from tools.environments.sandbox_scope import hosted_scope
+        from terminal_backends.hosted_scope import hosted_scope
 
         if hosted_scope() is not None:
             return False

@@ -1,10 +1,11 @@
 import { defineConfig } from 'vitest/config'
 
-export default defineConfig({
+import { workerSlotLimit } from '../scripts/vitest-worker-slots.mjs'
+
+export default defineConfig(async () => ({
   test: {
-    // Kleine CI-runners tonen meer host-CPU's dan hun eigen quota.
-    maxWorkers: process.env.GITHUB_ACTIONS ? 2 : undefined,
+    maxWorkers: process.env.GITHUB_ACTIONS ? 2 : await workerSlotLimit(),
     environment: 'node',
     include: ['**/*.test.ts', '**/*.test.mjs'],
   },
-})
+}))

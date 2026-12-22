@@ -1,11 +1,12 @@
 """A failed auxiliary judge is infrastructure failure, not a task verdict."""
 from hermes_cli import goals
+from hermes_cli.goals import kanban_loop
 import pytest
 
 
 def test_transport_failure_does_not_spend_another_goal_turn(monkeypatch):
     monkeypatch.setattr(
-        goals, "judge_goal",
+        kanban_loop, "judge_goal",
         lambda *a, **kw: ("continue", "judge error: InternalServerError", False, None, True),
     )
     turns, blocks = [], []
@@ -25,7 +26,7 @@ def test_transport_failure_does_not_spend_another_goal_turn(monkeypatch):
 
 def test_content_continue_still_spends_the_original_budget(monkeypatch):
     monkeypatch.setattr(
-        goals, "judge_goal",
+        kanban_loop, "judge_goal",
         lambda *a, **kw: ("continue", "acceptance is missing", False, None, False),
     )
     turns, blocks = [], []
@@ -66,7 +67,7 @@ def test_provider_reason_retains_only_safe_machine_fields(monkeypatch):
 
 
 def test_failed_block_write_does_not_report_block_success(monkeypatch):
-    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: (
+    monkeypatch.setattr(kanban_loop, "judge_goal", lambda *a, **k: (
         "continue", "judge error: InternalServerError", False, None, True))
 
     def fail(reason):
