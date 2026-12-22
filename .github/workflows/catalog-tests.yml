@@ -49,6 +49,9 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+          # test_plugin_identity_property.py takes 283 s to over 300 s on our 4-vCPU
+          # standard runner (152 s upstream), so the default 300 s file limit kills it.
+          HERMES_TEST_FILE_TIMEOUT: "600"
         run: |
           set -euo pipefail
           mapfile -t FILES < <(python3 scripts/ci/catalog_test_files.py)
