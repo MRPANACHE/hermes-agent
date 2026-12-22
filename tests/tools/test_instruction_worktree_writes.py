@@ -48,6 +48,10 @@ def world(tmp_path, monkeypatch):
     # only the fake account counts: pytest's tmp may itself sit in a real ``/home/<user>`` (then that real
     # home, and its ``tmp`` scratch, would swallow the fake one)
     monkeypatch.setattr(iww, "_homes_for", lambda path: {os.path.realpath(str(home))})
+    # the accounts and the system instruction directory of this machine stay out of the picture
+    monkeypatch.setattr(iww, "_ACCOUNT_HOMES", str(tmp_path / "accounts"))
+    monkeypatch.setattr(iww, "_SYSTEM_INSTRUCTION_DIR", str(tmp_path / "etc-claude-code"))
+    (tmp_path / "accounts").mkdir()
     # pytest's own tmp (here /var/tmp or /tmp) may sit under a system tree: the fake account must not inherit that
     monkeypatch.setattr(iww, "_SYSTEM_TREES", ("/etc",))
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -172,6 +176,70 @@ def test_live_place_that_merely_points_into_a_worktree_asks(world):
     assert not _allowed(world["home"] / "shortcut" / "AGENTS.md")  # spelled as a checkout directly under the home
     os.symlink(wt / "AGENTS.md", world["home"] / "AGENTS.md")
     assert not _allowed(world["home"] / "AGENTS.md")
+
+
+@pytest.mark.parametrize("live_name", ["proj/CLAUDE.md", "proj/.claude/CLAUDE.md"])
+def test_new_file_in_a_worktree_that_a_live_directory_links_to_asks(world, live_name):
+    """``~/proj -> worktree`` without the file: creating it there creates the live one."""
+    wt = _worktree(world)
+    os.symlink(wt, world["home"] / "proj")
+    target = wt / live_name.removeprefix("proj/")
+    assert not os.path.lexists(target)
+    assert not _allowed(target)
+
+
+def test_new_file_behind_a_link_whose_target_does_not_exist_yet_asks(world):
+    wt = _worktree(world)
+    os.symlink(wt / "later", world["home"] / "proj")
+    assert not _allowed(wt / "later" / "CLAUDE.md")
+
+
+def test_new_file_in_a_worktree_that_a_claude_directory_links_to_asks(world):
+    wt = _worktree(world)
+    (wt / "dot").mkdir()
+    os.symlink(wt / "dot", world["main"] / ".claude")
+    assert not _allowed(wt / "dot" / "CLAUDE.md")
+
+
+@pytest.mark.parametrize("live_name", [
+    "accounts/other/CLAUDE.md", "accounts/other/.claude/CLAUDE.md", "accounts/other/.codex/AGENTS.md",
+    "accounts/other/.hermes/SOUL.md", "etc-claude-code/CLAUDE.md"])
+def test_live_link_of_another_account_or_the_system_asks(world, live_name):
+    wt = _worktree(world)
+    live = world["home"].parent / live_name
+    live.parent.mkdir(parents=True)
+    os.symlink(wt / live.name, live)
+    assert not _allowed(wt / live.name)
+
+
+def test_new_file_in_a_worktree_that_another_account_links_to_asks(world):
+    wt = _worktree(world)
+    other = world["home"].parent / "accounts" / "other"
+    other.mkdir()
+    os.symlink(wt / "dot", other / ".claude")
+    assert not _allowed(wt / "dot" / "CLAUDE.md")
+
+
+def test_live_file_in_a_home_directory_that_cannot_be_listed_asks(world):
+    wt = _worktree(world)
+    closed = world["home"] / "closed"
+    closed.mkdir()
+    os.symlink(wt / "AGENTS.md", closed / "AGENTS.md")
+    closed.chmod(0o111)  # its files open by name, a listing is refused
+    try:
+        assert not _allowed(wt / "AGENTS.md")
+    finally:
+        closed.chmod(0o755)
+
+
+def test_new_instruction_file_in_an_ordinary_worktree_stays_free(world):
+    """Links elsewhere, a dangling one and a loop included, and other accounts do not switch the allowance off."""
+    wt = _worktree(world)
+    os.symlink(world["home"] / "tmp" / "gone", world["home"] / "stale")
+    os.symlink("loop", world["home"] / "loop")
+    (world["home"].parent / "accounts" / "other").mkdir()
+    assert _allowed(wt / "CLAUDE.md")
+    assert _allowed(wt / "new" / "AGENTS.md")
 
 
 def test_dotdot_out_of_a_worktree_asks(world):

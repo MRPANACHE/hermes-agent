@@ -31,6 +31,14 @@ its direct subdirectories except ``~/tmp`` (``~/.claude``, ``~/.codex``, main ch
 Hermes homes, the listed workspaces, and the ``.claude`` directory of each. Only the directory itself is
 listed, never its tree: a symlink deeper inside a checkout or profile is not seen.
 
+The real path of a live directory and of its ``.claude`` is live too, whether it exists or not: an instruction
+file written directly into it asks, so a linked working copy cannot gain one unasked. A link in a home counts
+while its target is still missing. The home, ``.claude``, ``.codex`` and ``.hermes`` of every account under
+``/home``, and ``/etc/claude-code``, are never listed: the usual spellings of the protected names are looked up
+in them, as in a home subdirectory that cannot be listed. Accepted limits: what this account may not see stays
+unseen (another account's ``.codex`` and ``.hermes``), other directories of other accounts are not looked at,
+and operator patterns are not looked up by name.
+
 Anything else, an unreadable live-source list included, answers no and the gate asks as before. Nothing
 here reads the environment: ``HOME`` or a flag cannot move a boundary, only files owned by root can.
 
@@ -78,6 +86,10 @@ _ACCOUNT_SCRATCH = "tmp"
 _ACCOUNT_SCRATCH_SUFFIX = "-wt"
 # Working copies of the Hermes runner itself (kanban tasks) are not live instructions.
 _RUNNER_WORKSPACES = ("kanban", "workspaces")
+# Fixed places looked up by name, never listed: in every account under the first, and the system's own.
+_ACCOUNT_HOMES = "/home"
+_ACCOUNT_PLACES = ("", ".claude", ".codex", ".hermes")
+_SYSTEM_INSTRUCTION_DIR = "/etc/claude-code"
 
 
 def _within(path: str, tree: str) -> bool:
@@ -172,17 +184,34 @@ def _profile_trees(homes: set[str]) -> list[str]:
     return list(trees)
 
 
+def _named_targets(place: str) -> set[str]:
+    """Where links under the usual spellings of the protected names in ``place`` lead, without listing it; a
+    plain file there is covered by the directory itself. No access is no error."""
+    from tools.file_tools_write_guards import _PROTECTED_INSTRUCTION_BASENAMES
+
+    names = set()
+    for name in _PROTECTED_INSTRUCTION_BASENAMES:
+        stem, extension = os.path.splitext(name)
+        names.update({name, stem.upper() + extension, stem.title() + extension})
+    paths = (os.path.join(place, name) for name in names)
+    return {os.path.realpath(path) for path in paths if os.path.islink(path)}
+
+
 def _instruction_targets(workspaces: list[str], homes: set[str]) -> set[str]:
-    """Realpath of every instruction file that sits in a live directory: where a live symlink really leads.
+    """Realpath of every instruction file that sits in a live directory (where a live symlink really leads), and
+    of every live directory and its ``.claude``, existing or not: a file created directly there is live at once.
 
     Lists those directories only, no trees, so a write stays quick. An unreadable live directory raises (the
-    caller then asks); an unreadable subdirectory of a home is skipped, its account cannot load it either."""
+    caller then asks); a subdirectory of a home that cannot be listed is looked up by name."""
     from tools.file_tools_write_guards import _PROTECTED_INSTRUCTION_BASENAMES, _protected_instruction_config
 
     patterns = [pattern.lower() for pattern in _protected_instruction_config()[1]]
     targets: set[str] = set()
 
-    def collect(directory: str) -> None:
+    def collect(directory: str, *, by_name_if_unlistable: bool = False) -> None:
+        real = os.path.realpath(directory)
+        dot = os.path.join(real, ".claude")
+        targets.update((real, os.path.realpath(dot) if os.path.islink(dot) else dot))
         for place in (directory, os.path.join(directory, ".claude")):
             try:
                 with os.scandir(place) as entries:
@@ -193,16 +222,27 @@ def _instruction_targets(workspaces: list[str], homes: set[str]) -> set[str]:
                             targets.add(os.path.realpath(entry.path))
             except (FileNotFoundError, NotADirectoryError):
                 pass
+            except PermissionError:
+                if not by_name_if_unlistable:
+                    raise
+                targets.update(_named_targets(place))
 
     hermes = [os.path.join(home, ".hermes") for home in homes] + _hermes_trees()
     for directory in {*homes, *workspaces, *hermes, *_profile_trees(homes)}:
         collect(directory)
     for home in homes:
         with os.scandir(home) as entries:
-            subdirectories = [e.path for e in entries if e.name != _ACCOUNT_SCRATCH and os.path.isdir(e.path)]
+            subdirectories = [
+                e.path for e in entries if e.name != _ACCOUNT_SCRATCH
+                # a link with a missing target becomes a live directory the moment the target appears
+                and (os.path.isdir(e.path) or (e.is_symlink() and not os.path.lexists(os.path.realpath(e.path))))]
         for directory in subdirectories:
-            with contextlib.suppress(PermissionError):
-                collect(directory)
+            collect(directory, by_name_if_unlistable=True)
+    places = [os.path.join(_ACCOUNT_HOMES, account, place)
+              for account in os.listdir(_ACCOUNT_HOMES) for place in _ACCOUNT_PLACES]
+    for place in [*places, _SYSTEM_INSTRUCTION_DIR]:
+        targets.add(os.path.realpath(place))
+        targets.update(_named_targets(place))
     return targets
 
 
@@ -339,7 +379,8 @@ def _acceptable_location(path: str, workspaces: list[str]) -> bool:
             return False  # ~/<repo>: where the agents' main checkouts live, listed or not
         if root in workspaces:
             return False
-    return path not in _instruction_targets(workspaces, homes)
+    targets = _instruction_targets(workspaces, homes)
+    return path not in targets and os.path.dirname(path) not in targets
 
 
 def _not_hardlinked(real: str) -> bool:
