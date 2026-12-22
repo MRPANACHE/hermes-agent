@@ -1222,15 +1222,15 @@ def test_least_used_strategy_selects_lowest_count(tmp_path, monkeypatch):
     """least_used strategy should select the credential with the lowest request_count."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.setattr(
-        "agent.credential_pool.get_pool_strategy",
+        "agent.credential_pool.pool.get_pool_strategy",
         lambda _provider: "least_used",
     )
     monkeypatch.setattr(
-        "agent.credential_pool._seed_from_singletons",
+        "agent.credential_pool.seeding._seed_from_singletons",
         lambda provider, entries: (False, set()),
     )
     monkeypatch.setattr(
-        "agent.credential_pool._seed_from_env",
+        "agent.credential_pool.seeding._seed_from_env",
         lambda provider, entries: (False, set()),
     )
     _write_auth_store(
@@ -1529,7 +1529,7 @@ class TestMostRemainingStrategy:
         ]
         used = {"token-restricted": 1.0, "token-usable": 60.0}
         monkeypatch.setattr(
-            "agent.credential_pool.auth_mod._probe_codex_quota_snapshot",
+            "agent.credential_pool.pool.auth_mod._probe_codex_quota_snapshot",
             lambda token, **_kwargs: {"worst_used_percent": used[token]},
         )
         pool = CredentialPool("openai-codex", entries)
@@ -1566,11 +1566,11 @@ class TestMostRemainingStrategy:
             },
         }
         monkeypatch.setattr(
-            "agent.credential_pool.auth_mod._probe_codex_quota_snapshot",
+            "agent.credential_pool.pool.auth_mod._probe_codex_quota_snapshot",
             lambda token, **_kwargs: snapshots[token],
         )
         with _patch(
-            "agent.credential_pool.get_pool_strategy",
+            "agent.credential_pool.pool.get_pool_strategy",
             return_value=STRATEGY_MOST_REMAINING,
         ):
             pool = CredentialPool("openai-codex", entries)
@@ -1597,7 +1597,7 @@ class TestMostRemainingStrategy:
                              access_token="token-unknown", priority=1),
         ]
         monkeypatch.setattr(
-            "agent.credential_pool.auth_mod._probe_codex_quota_snapshot",
+            "agent.credential_pool.pool.auth_mod._probe_codex_quota_snapshot",
             lambda token, **_kwargs: (
                 {"primary_used_percent": 100.0,
                  "secondary_used_percent": 100.0,
@@ -1606,7 +1606,7 @@ class TestMostRemainingStrategy:
             ),
         )
         with _patch(
-            "agent.credential_pool.get_pool_strategy",
+            "agent.credential_pool.pool.get_pool_strategy",
             return_value=STRATEGY_MOST_REMAINING,
         ):
             pool = CredentialPool("openai-codex", entries)
