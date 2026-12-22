@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from hermes_cli import goals, kanban_db as kb
+from hermes_cli.goals import kanban_loop
 
 
 @pytest.fixture
@@ -28,7 +29,7 @@ def exhausted(tmp_path, monkeypatch):
     assert kb.unblock_task(conn, task_id)
     kb.add_comment(conn, task_id, "david", "Decision: add one; preserve existing file.")
     task = kb.claim_task(conn, task_id)
-    monkeypatch.setattr(goals, "judge_goal", lambda *args, **kwargs: ("continue", "remaining work", False, None, False))
+    monkeypatch.setattr(kanban_loop, "judge_goal", lambda *args, **kwargs: ("continue", "remaining work", False, None, False))
     result = goals.run_kanban_goal_loop(
         task_id=task_id, goal_text=task.title, first_response="File retained; decision add one read.",
         max_turns=1, run_turn=lambda _prompt: pytest.fail("must block before spending another turn"),
@@ -184,7 +185,7 @@ def test_historical_block_needs_linked_execution_proof(exhausted):
 
 
 def test_failure_to_finalize_is_not_turn_exhaustion(monkeypatch):
-    monkeypatch.setattr(goals, "judge_goal", lambda *args, **kwargs: ("done", "looks complete", False, None, False))
+    monkeypatch.setattr(kanban_loop, "judge_goal", lambda *args, **kwargs: ("done", "looks complete", False, None, False))
     blocks = []
     result = goals.run_kanban_goal_loop(
         task_id="fixture", goal_text="finalize", first_response="done", max_turns=3,

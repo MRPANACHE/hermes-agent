@@ -48,7 +48,7 @@ def tick(conn, tid):
     row = conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
     dispatch._dispatch_lane_task(conn, row, row["assignee"], result,
         lane="ready", dry_run=False, ttl_seconds=900, board=None,
-        failure_limit=2, spawn_fn=lambda task, workspace: None,
+        failure_limit=2, spawn_fn=lambda task, workspace, **_: None,
         per_profile_cap=None, per_profile_running={})
     return result
 
@@ -185,7 +185,7 @@ def test_lookup_budget_is_bounded_and_unread_pr_remains_guarded(board):
 def test_full_dispatch_tick_claims_once_after_terminal_read(board):
     tid, _, _ = resolved_parent(board)
     with patch("subprocess.run", return_value=gh_reply()), patch.object(dispatch, "_memory_pressure_level", return_value="ok"):
-        first = kb.dispatch_once(board, max_in_progress=1, reconcile_orphans=False, spawn_fn=lambda task, workspace: None)
-        second = kb.dispatch_once(board, max_in_progress=1, reconcile_orphans=False, spawn_fn=lambda task, workspace: None)
+        first = kb.dispatch_once(board, max_in_progress=1, reconcile_orphans=False, spawn_fn=lambda task, workspace, **_: None)
+        second = kb.dispatch_once(board, max_in_progress=1, reconcile_orphans=False, spawn_fn=lambda task, workspace, **_: None)
     assert [s[0] for s in first.spawned] == [tid]
     assert not second.spawned
