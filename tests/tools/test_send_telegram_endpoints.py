@@ -35,13 +35,14 @@ def test_profile_endpoints_reach_standalone_bot(extra, expected, proxy, route):
         if route == "tool":
             result = asyncio.run(_send_to_platform(Platform.TELEGRAM, pconfig, "12345", "hello"))
         else:
-            from plugins.platforms.telegram.adapter import _standalone_send
-            result = asyncio.run(_standalone_send(pconfig, "12345", "hello"))
+            from plugins.platforms.telegram.standalone import standalone_send
+            result = asyncio.run(standalone_send(pconfig, "12345", "hello"))
     assert "error" not in result, result
     kwargs = dict(constructor.call_args.kwargs)
     assert kwargs.pop("token") == "123:test"
-    if proxy and proxy != "broken":
-        kwargs.pop("request")
-        kwargs.pop("get_updates_request")
+    if proxy != "broken":  # the sender always builds the adapter's request pair
+        assert kwargs.pop("request") is request.return_value
+        assert kwargs.pop("get_updates_request") is request.return_value
+        assert [call.kwargs.get("proxy") for call in request.call_args_list] == [proxy, proxy]
     assert kwargs == expected
     bot.send_message.assert_awaited_once()
