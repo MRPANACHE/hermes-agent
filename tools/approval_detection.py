@@ -1256,35 +1256,56 @@ def _powershell_command_payload(args: list[str]) -> str | None:
     return None
 
 
+def _iter_segment_findings(command, inspect_segment):
+    """Replay findings for identical adjacent segments; do not retain command text across calls."""
+    previous = None
+    findings = []
+    for segment in _iter_top_level_shell_segments(command):
+        if segment == previous:
+            yield from findings
+            continue
+        previous = segment
+        findings = []
+        for finding in inspect_segment(segment):
+            findings.append(finding)
+            yield finding
+
+
 def _execution_flag_findings(command: str):
     """Yield scoped execution mechanisms and any executable payloads."""
-    for segment in _iter_top_level_shell_segments(command):
-        for start, _, word in _iter_shell_command_word_spans(segment):
-            executable = _deobfuscate_shell_word_for_detection(word)
-            tokens = _shell_segment_tokens(segment, start)
-            executable_name = os.path.basename(executable).lower()
-            family = _interpreter_family(executable)
-            if tokens is None:
-                if family is not None or executable_name in _READ_TOOL_EXEC_FLAGS:
-                    yield (_MALFORMED_EXEC_DESCRIPTION, None)
-                continue
-            if not tokens:
-                continue
-            args = tokens[1:]
-            if family and _interpreter_exec_flag(family, args):
-                yield ("script execution via -e/-c flag",
-                       _powershell_command_payload(args) if family == "powershell" else None)
-            elif family and any(token.startswith("<<") for token in args):
-                yield ("script execution via heredoc", None)
-            else:
-                if executable_name in _SHELL_NAMES:
-                    found, payload = _bash_exec_payload(args)
-                    if found:
-                        yield ("shell command via -c/-lc flag", payload)
-                if executable_name in _READ_TOOL_EXEC_FLAGS:
-                    finding = _read_tool_exec_flag(executable_name, args)
-                    if finding:
-                        yield (f"arbitrary program execution via {executable_name} {finding[0]}", finding[1])
+    yield from _iter_segment_findings(command, _execution_flag_segment_findings)
+
+
+def _execution_flag_segment_findings(segment: str):
+    for start, _, word in _iter_shell_command_word_spans(segment):
+        executable = _deobfuscate_shell_word_for_detection(word)
+        executable_name = os.path.basename(executable).lower()
+        family = _interpreter_family(executable)
+        # Keep the command-position scan; these are the only families using arguments below.
+        if family is None and executable_name not in _SHELL_NAMES and executable_name not in _READ_TOOL_EXEC_FLAGS:
+            continue
+        tokens = _shell_segment_tokens(segment, start)
+        if tokens is None:
+            if family is not None or executable_name in _READ_TOOL_EXEC_FLAGS:
+                yield (_MALFORMED_EXEC_DESCRIPTION, None)
+            continue
+        if not tokens:
+            continue
+        args = tokens[1:]
+        if family and _interpreter_exec_flag(family, args):
+            yield ("script execution via -e/-c flag",
+                   _powershell_command_payload(args) if family == "powershell" else None)
+        elif family and any(token.startswith("<<") for token in args):
+            yield ("script execution via heredoc", None)
+        else:
+            if executable_name in _SHELL_NAMES:
+                found, payload = _bash_exec_payload(args)
+                if found:
+                    yield ("shell command via -c/-lc flag", payload)
+            if executable_name in _READ_TOOL_EXEC_FLAGS:
+                finding = _read_tool_exec_flag(executable_name, args)
+                if finding:
+                    yield (f"arbitrary program execution via {executable_name} {finding[0]}", finding[1])
 
 
 def _eval_payload(args: list[str]) -> str | None:
@@ -1299,16 +1320,19 @@ def _eval_payload(args: list[str]) -> str | None:
 def _eval_payloads(command: str):
     """Yield the code each ``eval`` in *command* hands back to the shell, like a ``-c`` payload.
     Kept out of _execution_flag_findings: eval is not itself a dangerous mechanism, only its code is."""
-    for segment in _iter_top_level_shell_segments(command):
-        for start, _, word in _iter_shell_command_word_spans(segment):
-            if os.path.basename(_deobfuscate_shell_word_for_detection(word)).lower() != "eval":
-                continue
-            # Bound to eval's own command: a `$(eval …)` / backtick nested in an outer command ends at
-            # its closing `)`/`` ` ``, so the outer command's arguments are not eval code.
-            tokens = _shell_segment_tokens(_shell_command_segment(segment, start), 0)
-            payload = _eval_payload(tokens[1:]) if tokens else None
-            if payload:
-                yield payload
+    yield from _iter_segment_findings(command, _eval_segment_payloads)
+
+
+def _eval_segment_payloads(segment: str):
+    for start, _, word in _iter_shell_command_word_spans(segment):
+        if os.path.basename(_deobfuscate_shell_word_for_detection(word)).lower() != "eval":
+            continue
+        # Bound to eval's own command: a `$(eval …)` / backtick nested in an outer command ends at
+        # its closing `)`/`` ` ``, so the outer command's arguments are not eval code.
+        tokens = _shell_segment_tokens(_shell_command_segment(segment, start), 0)
+        payload = _eval_payload(tokens[1:]) if tokens else None
+        if payload:
+            yield payload
 
 
 def _nested_payloads(source: str, eval_depth: int, capped: list[str] | None):
