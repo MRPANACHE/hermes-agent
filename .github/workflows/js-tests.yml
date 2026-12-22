@@ -8,22 +8,77 @@ on:
         description: Commit to test and build. Empty keeps the triggering commit.
         type: string
         default: ''
+      base_sha:
+        description: Pre-push base SHA for diff-scoped lint checks on multi-commit pushes. Empty keeps HEAD^1.
+        type: string
+        default: ''
 
 jobs:
-  check:
-    name: JS & TS checks (${{ matrix.partition }}/4)
-    # Verdeel de volledige populatie, inclusief de zware UI-suite, over native
-    # Vitest-shards. Meer workers op één tweecorehost lost oversubscriptie niet op.
-    strategy:
-      fail-fast: false
-      matrix:
-        partition: [1, 2, 3, 4]
-    runs-on: ubuntu-latest
+  workspaces:
+    name: List pnpm checks and test the WhatsApp bridge
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      checks: ${{ steps.matrix.outputs.checks }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+      - name: Set up the locked JS build toolchain
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '[]'
+          test-environment: 'true'
+      - uses: ./.github/actions/retry
+        with:
+          command: just js-install
+      # Restore the existing per-check matrix rather than running the former
+      # 32-core payload on one standard runner. Discovery remains source-owned.
+      - name: List the complete existing check set
+        id: matrix
+        run: |
+          node --input-type=module -e '
+          import { execFileSync } from "node:child_process";
+          const lines = execFileSync(process.execPath,
+            [".github/scripts/run-workspace-checks.mjs", "--list"], { encoding: "utf8" })
+            .trim().split("\n");
+          const checks = lines.flatMap(line => {
+            const [pkg, script] = line.split(" :: ");
+            if (!pkg || !script) throw new Error("Invalid native check: " + line);
+            const shards = pkg === "apps/desktop" && script === "check:test:ui"
+              ? ["1/4", "2/4", "3/4", "4/4"] : [""];
+            return shards.map(shard => ({ package: pkg, script, shard }));
+          });
+          if (!checks.length) throw new Error("No native workspace checks");
+          console.log("checks=" + JSON.stringify(checks));
+          ' >> "$GITHUB_OUTPUT"
+      # This standalone package is outside npm workspace discovery. Keep its
+      # original locked install and all node tests as a required prerequisite.
+      - name: Install WhatsApp bridge dependencies
+        uses: ./.github/actions/retry
+        with:
+          command: just js-install-whatsapp-bridge
+      - name: Run WhatsApp bridge node tests
+        run: just test-whatsapp-bridge
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
+  check:
+    name: ${{ matrix.package }} / ${{ matrix.script }} ${{ matrix.shard }}
+    needs: workspaces
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.workspaces.outputs.checks) }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          # Parent commit (HEAD^1) lets diff-scoped oxlint warning checks compare PR/push diffs.
+          fetch-depth: 2
       - name: Set up the locked JS build toolchain
         id: node
         uses: ./.github/actions/setup-pm
@@ -59,11 +114,16 @@ jobs:
       # The ~/.cache/electron download cache stays out of the key on purpose.
       # ``pnpm install`` is skipped on a hit, so nothing reads that cache. It only
       # makes the archive larger.
+      #
+      # Restore here, save right after the install below: a pull request only
+      # restores (its tree would land in its own scope, where nothing but that
+      # PR reads it), and the saved tree is the install's, before any check
+      # writes into it.
       - name: Restore node_modules
         id: node-modules-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &node-modules-trees |
             node_modules
             apps/*/node_modules
             ui-tui/node_modules
@@ -74,10 +134,10 @@ jobs:
 
       # Vitest records each file's duration and result under
       # node_modules/.vite/vitest and orders the next run from it, longest first.
-      # The run that misses the cache writes it before the post step saves the
-      # tree, so every hit until the next lockfile change replays that one run's
-      # order: the slowest jsdom suites all start cold together and starve the
-      # rest past their 15s timeout. Drop it so each run orders from scratch.
+      # A tree saved after the checks would replay that one run's order on every
+      # hit until the next lockfile change: the slowest jsdom suites all start
+      # cold together and starve the rest past their 15s timeout. The save below
+      # runs before the checks; this drops history from trees saved earlier.
       - name: Drop vitest run history from the restored tree
         run: rm -rf node_modules/.vite/vitest apps/*/node_modules/.vite/vitest ui-tui/node_modules/.vite/vitest ui-tui/packages/*/node_modules/.vite/vitest tests-js/node_modules/.vite/vitest web/node_modules/.vite/vitest
 
@@ -105,36 +165,43 @@ jobs:
       - name: Prepare locked Electron runtime before parallel checks
         run: just electron-runtime
 
-      # The WhatsApp bridge is a standalone npm package, outside the root
-      # workspaces, so run-workspace-checks never sees it. Two of its suites
-      # import @whiskeysockets/baileys, so install its own lockfile first;
-      # --ignore-scripts because the tests need no native build.
-      - name: Install WhatsApp bridge dependencies
-        uses: ./.github/actions/retry
+      - name: Save node_modules
+        if: github.event_name != 'pull_request' && steps.node-modules-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          command: just js-install-whatsapp-bridge
-      - name: Run WhatsApp bridge node tests
-        run: just test-whatsapp-bridge
+          path: *node-modules-trees
+          key: ${{ steps.node-modules-cache.outputs.cache-primary-key }}
 
-      # Every check runs at the same time. The step fails only after all of
-      # them finish. There are two reasons this is not ``pnpm -r run check``.
-      #
-      #   * ``-r`` stops at the first workspace that fails. A
-      #     run then reports one failure, where the matrix this replaced
-      #     reported every failure together.
-      #   * The unit of work is a CHECK, and not a workspace. apps/desktop is
-      #     most of the payload, and its own ``check`` is a serial && chain.
-      #     A spread across workspaces alone leaves that chain as the long
-      #     pole. This expands the ``check:*`` sub-scripts of a package, so
-      #     its lint, ui, electron and plugin suites all run together. That
-      #     is the same selection rule the old matrix job used.
-      #
-      # Discovery is ``pnpm ls -r --depth -1 --json``. A new package or a new
-      # ``check:*`` script needs no change here. An empty list is an error and
-      # not an empty run, because an empty run reports green after it checks
-      # nothing.
+      - name: Fetch push base commit for diff-scoped lint checks
+        id: lint-base
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+              echo "base=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::Could not fetch push base commit ${BASE_SHA}; falling back to HEAD^1"
+              echo "base=" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "base=" >> "$GITHUB_OUTPUT"
+          fi
+
+      # One check per matrix leg: the former 16-vCPU payload does not fit a standard runner.
       - name: Run all workspace checks
-        run: node .github/scripts/run-workspace-checks.mjs --concurrency 2 --partition ${{ matrix.partition }}/4
+        env:
+          OXLINT_WARN_BASE: ${{ steps.lint-base.outputs.base }}
+          CHECK_PACKAGE: ${{ matrix.package }}
+          CHECK_SCRIPT: ${{ matrix.script }}
+          CHECK_SHARD: ${{ matrix.shard }}
+        run: |
+          if [ -n "$CHECK_SHARD" ]; then
+            # pnpm forwards script arguments through the nested pnpm run test:ui.
+            pnpm --dir "$CHECK_PACKAGE" run "$CHECK_SCRIPT" --shard="$CHECK_SHARD"
+          else
+            pnpm --dir "$CHECK_PACKAGE" run "$CHECK_SCRIPT"
+          fi
       - name: Check the checkout is clean
         # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
         # leaves an untracked or modified file in the checkout is reported here. Runs only when

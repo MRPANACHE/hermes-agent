@@ -1,5 +1,7 @@
 """Shell rewrite contracts independent of ownership-supervisor child count."""
 from unittest.mock import MagicMock, patch
+
+from terminal_backends import process_registry as registry_module
 from tests.tools import test_process_registry as support
 
 registry = support.registry
@@ -29,7 +31,7 @@ class TestSpawnRewriteCompoundBackground:
         fake_thread = MagicMock()
         fake_thread.daemon = False
 
-        with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+        with patch.object(registry_module, "_find_shell", return_value="/bin/bash"), \
              patch("subprocess.Popen", side_effect=fake_popen), \
              patch("threading.Thread", return_value=fake_thread), \
              patch.object(registry, "_write_checkpoint"):
@@ -55,7 +57,7 @@ class TestSpawnRewriteCompoundBackground:
         fake_thread = MagicMock()
         fake_thread.daemon = False
 
-        with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+        with patch.object(registry_module, "_find_shell", return_value="/bin/bash"), \
              patch.dict("sys.modules", {"ptyprocess": mock_pty_module}), \
              patch("threading.Thread", return_value=fake_thread), \
              patch.object(registry, "_write_checkpoint"):
