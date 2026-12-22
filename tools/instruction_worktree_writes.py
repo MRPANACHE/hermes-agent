@@ -3,11 +3,8 @@
 Operator decision 2026-11-23 (standing): an agent may change instruction files (AGENTS.md, SOUL.md,
 CLAUDE.md, ...) in a repo working copy to make a PR, without approval per write. The change still goes
 through PR, CI, review and the repo's own rollout. The account's own instruction files and the main checkouts
-that agents read their instructions from stay behind the approval gate in ``file_tools_write_guards``.
-
-On this release that gate does NOT ask for an instruction file that lives inside the active Hermes home or
-anywhere under the Hermes root: the agent's own SOUL.md, the root's and that of every profile under it are
-written without approval. That is an older, separate gap in the gate, which this module neither opens nor closes.
+that agents read their instructions from stay behind the approval gate in ``file_tools_write_guards``, as do
+the instruction files inside the Hermes home and root (the agent's own SOUL.md, the root's, every profile's).
 
 ``pr_worktree_write_allowed`` answers one question for ONE path: may the gate skip its approval prompt?
 It says yes only when ALL of these hold, judged on the path as written and on its realpath alike:
