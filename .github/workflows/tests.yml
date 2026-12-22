@@ -73,7 +73,9 @@ jobs:
           # Tests that drive the real scripts/build/node-deps.mjs need pnpm (and
           # with it PM's Node) on PATH.
           packages: pnpm
-          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]'
+          # `telegram`: tests/gateway/outbound/test_send_message_tool.py en andere
+          # Telegram-tests slaan zichzelf zonder deze SDK in hun geheel over.
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain", "telegram"]'
           test-environment: 'true'
           prune-python-cache: true
 
