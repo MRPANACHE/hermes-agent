@@ -60,8 +60,8 @@ def test_cron_submits_once_with_original_identity_after_native_wait(home, monkey
     monkeypatch.setattr(session_cron, 'owner_for_home', lambda home: None)
     calls = []
     class Peer:
-        async def rpc(self, method, **params):
-            calls.append((method, params))
+        async def rpc(self, method, *, _timeout=None, **params):
+            calls.append((method, _timeout, params))
             if method == 'cron.submit':
                 return {'session_id': 'owner-session', 'admission_id': 'same-admission'}
             assert method == 'cron.status'
@@ -73,8 +73,8 @@ def test_cron_submits_once_with_original_identity_after_native_wait(home, monkey
     monkeypatch.setattr(gateway_client, 'connect_gateway', connected)
     job = {'id': 'abc012345678', 'execution_id': 'original-fire'}
     assert scheduler_authority.run_canonical_job(job) == (True, 'document', 'answer', None)
-    submits = [p for method, p in calls if method == 'cron.submit']
-    assert submits == [{'job_id': job['id'], 'request_id': 'original-fire', 'extra_prompt': None}]
+    submits = [(timeout, params) for method, timeout, params in calls if method == 'cron.submit']
+    assert submits == [(240, {'job_id': job['id'], 'request_id': 'original-fire', 'extra_prompt': None})]
 
 
 def test_nonmaintenance_error_is_not_hidden_or_retried(home, monkeypatch):
