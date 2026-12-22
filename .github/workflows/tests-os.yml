@@ -19,9 +19,8 @@ name: OS-specific tests
 # platforms`` expression selects "this host's own marked tests" on either
 # lane — the helper narrows WHICH FILES get imported first.)
 #
-# Not sliced. The marked set is small next to the Linux suite, so one runner
-# per OS and architecture is enough: on Windows arm64 every slice would pay the
-# ~3 min checkout + native build + setup-pm again. Each lane
+# macOS and Windows arm64 run in two slices: the standard runners this fork uses
+# have 3-4 cores. Each lane
 # FAILS when it selects zero tests (pytest exit code 5) — a
 # renamed marker or bad selector can never report a green job that ran
 # nothing.
@@ -103,16 +102,6 @@ jobs:
           - name: Windows-only tests
             runner: windows-latest
             marker: windows
-          - name: Windows-only tests (arm64, 1/2)
-            runner: windows-11-arm
-            marker: windows
-            timeout: 60
-            slice: 1/2
-          - name: Windows-only tests (arm64, 2/2)
-            runner: windows-11-arm
-            marker: windows
-            timeout: 60
-            slice: 2/2
     steps:
       # macOS has no Blacksmith git mirror (Linux and Windows do), so a plain checkout
       # downloads the whole depth-1 tree from GitHub: 12-80 s, ~20 s typical. Seeding
@@ -357,21 +346,18 @@ jobs:
         uses: ./.github/actions/check-clean-worktree
 
   os-tests-win-arm64:
-    # One 16-core job (16 workers). Each of the two slices it replaced spent ~170 s
-    # of its ~330 s on checkout, native build deps and setup-pm, and GitHub bills
-    # every job's minutes rounded up: one job pays that setup, one runner queue and
-    # one rounding instead of two. Not 32 cores: the step is CPU-bound (32 workers on
-    # 16 cores doubled the summed file time), but at 32 cores
-    # test_install_ps1_pinned_git_extract.py alone (~115-130 s, one test) sets the
-    # step's length, so the job got ~90 s shorter for ~1.6x the price per run. Not 8
-    # cores: there test_failed_setup_never_runs_child_and_releases_handles
-    # (tests/hermes_cli/test_local_runtime_processes.py) failed in 2 of 7 runs.
+    # Two slices on the standard arm64 runner: upstream's single job needs its
+    # org-created 16-core runner, which this fork does not have, so it queued forever.
     # Separated from os-tests so pull requests outside ARM64 paths skip it while
     # push, dispatch, and release runs still execute it.
-    name: Windows-only tests (arm64)
+    name: Windows-only tests (arm64, ${{ matrix.slice }})
     if: inputs.windows_arm64
-    runs-on: windows-latest-16-core-arm
+    runs-on: windows-11-arm
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: ['1/2', '2/2']
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -435,7 +421,7 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          HERMES_TEST_WORKERS: '16'
+          HERMES_TEST_SLICE: ${{ matrix.slice }}
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
