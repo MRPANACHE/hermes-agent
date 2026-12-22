@@ -279,7 +279,7 @@ class TestFillInCrossOriginFrame:
     def test_human_takeover_at_the_write_refuses_in_frame_too(self, store):
         """The Bot Desktop lease re-admit at the write applies to frame writes as well."""
         from tools import browser_vault_tool
-        from tools.bot_desktop import lease as bd_lease
+        from bots.desktop import lease as bd_lease
 
         meta = _add_login(store)
         browser = FakeBrowser(TOP, frames={"S-login": (LOGIN, PASSWORD_CONTROLS)})
