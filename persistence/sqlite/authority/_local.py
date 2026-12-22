@@ -21,6 +21,9 @@ from session_rules.local_create import same_create_retry
 from ..gateway._local_lineage import hand_off_conversations, moved_receipts
 from ._runtime import _epoch, _json
 
+# De gemeten transcriptcommit duurde 111 s; deze cron-reservering wacht buiten de eigenaarlus.
+CRON_SESSION_CREATE_PATIENCE_S = 180.0
+
 
 def commit_local_session(holder, *, epoch, receipt, client_request, created_source, owner=None):
     """Reserve the row, route and immutable policy together, before publication. Returns ``(receipt, created)``:
@@ -84,7 +87,8 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
                      (route, _json(entry), started))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
         return receipt, True
-    return holder._execute_write(write)
+    patience_s = CRON_SESSION_CREATE_PATIENCE_S if receipt['policy'].get('source') == 'cron' else None
+    return holder._execute_write(write, patience_s=patience_s)
 
 
 def _row_cwd(policy):
