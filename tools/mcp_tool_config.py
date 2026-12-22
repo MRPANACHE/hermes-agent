@@ -15,9 +15,18 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from hermes_cli.stderr_timestamp import stamp_line, timestamp
-from tools.mcp_tool_common import _env_ref_name, _prepend_path
+from tools.mcp_tool_common import _core, _env_ref_name, _prepend_path
 
 logger = logging.getLogger("tools.mcp_tool")
+
+
+def _profile_log_suffix() -> str:
+    """Existing profile ID for MCP lifecycle logs, or empty outside a named profile scope."""
+    from hermes_constants import get_hermes_home, profile_name_for_home
+    scope = _core._mcp_registry_scope() or get_hermes_home()
+    profile_id = profile_name_for_home(scope)
+    return f" [profile={profile_id}]" if profile_id else ""
+
 
 _mcp_stderr_log_fh: dict[str, Any] = {}  # profile home key -> handle
 _mcp_stderr_log_lock = threading.Lock()
@@ -109,9 +118,12 @@ class _StderrTee:
 def _write_stderr_log_header(server_name: str) -> None:
     """Session marker so operators can find each server's output in the shared log; it leads with the
     same stamp as every server line (``_StderrTee``) so ``hermes logs mcp --since`` can filter it."""
+    logger.warning("Starting MCP server '%s'%s", server_name, _profile_log_suffix())
     fh = _get_mcp_stderr_log()
     try:
-        fh.write(f"\n{timestamp()} ===== starting MCP server '{server_name}' =====\n")
+        fh.write(
+            f"\n{timestamp()} ===== starting MCP server '{server_name}'{_profile_log_suffix()} =====\n"
+        )
         fh.flush()
     except Exception:
         pass

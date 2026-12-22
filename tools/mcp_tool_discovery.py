@@ -454,11 +454,13 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
         return_exceptions=True)
     for name, result in zip(new_servers, results):
         if isinstance(result, BaseException):
-            command = new_servers.get(name, {}).get("command")
-            message = _note_connect_failure(name, result)
-            logger.warning("Failed to connect to MCP server '%s'%s: %s%s",
-                           name, f" (command={command})" if command else "", message,
-                           _stderr_tail_note(name))
+            _note_connect_failure(name, result)
+            logger.warning(
+                "Failed to connect to MCP server '%s'%s: %s",
+                name,
+                _config._profile_log_suffix(),
+                type(result).__name__,
+            )
         else:
             _note_connect_success(name)
 

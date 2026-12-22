@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 from tools.mcp_tool_common import _core, _get_lifecycle_seconds, _jittered, _resolve_tool_timeout
+from tools import mcp_tool_config as _config
 from tools import mcp_tool_errors as _errors
 from tools import mcp_tool_registration as _registration
 from tools import mcp_tool_sampling as _sampling
@@ -471,9 +472,19 @@ class MCPServerRunMixin:
                 "until it recovers (state: degraded → parked): %s: %s",
                 self.name, _core._MAX_RECONNECT_RETRIES, _core._PARKED_RETRY_INTERVAL, type(root).__name__, root)
             return await self._park_and_rearm("from parked state", budget)
-        logger.debug("MCP server '%s' connection lost (attempt %d/%d), reconnecting in %.0fs: %s: %s",
-                     self.name, self._reconnect_retries, _core._MAX_RECONNECT_RETRIES, budget.backoff,
-                     type(root).__name__, root)
+        logger.warning("MCP server '%s'%s retrying connection (attempt %d/%d)",
+                    self.name, _config._profile_log_suffix(), self._reconnect_retries,
+                    _core._MAX_RECONNECT_RETRIES)
+        logger.debug(
+            "MCP server '%s'%s connection lost (attempt %d/%d), reconnecting in %.0fs: %s: %s",
+            self.name,
+            _config._profile_log_suffix(),
+            self._reconnect_retries,
+            _core._MAX_RECONNECT_RETRIES,
+            budget.backoff,
+            type(root).__name__,
+            root,
+        )
         await self._backoff_sleep(budget)
         return not self._shutdown_event.is_set()
 
@@ -496,10 +507,19 @@ class MCPServerRunMixin:
                 "requested (state: connecting → parked): %s: %s",
                 self.name, _core._MAX_INITIAL_CONNECT_RETRIES, type(root).__name__, root)
             return await self._park_initial_failure(exc, "after initial connection failures", budget)
+        logger.warning("MCP server '%s'%s retrying initial connection (attempt %d/%d)",
+                    self.name, _config._profile_log_suffix(), budget.initial_retries,
+                    _core._MAX_INITIAL_CONNECT_RETRIES)
         logger.debug(
-            "MCP server '%s' initial connection failed (attempt %d/%d), retrying in %.0fs: %s: %s",
-            self.name, budget.initial_retries, _core._MAX_INITIAL_CONNECT_RETRIES, budget.backoff,
-            type(root).__name__, root)
+            "MCP server '%s'%s initial connection failed (attempt %d/%d), retrying in %.0fs: %s: %s",
+            self.name,
+            _config._profile_log_suffix(),
+            budget.initial_retries,
+            _core._MAX_INITIAL_CONNECT_RETRIES,
+            budget.backoff,
+            type(root).__name__,
+            root,
+        )
         await self._backoff_sleep(budget)
         if self._shutdown_event.is_set():
             self._publish_error(exc)
