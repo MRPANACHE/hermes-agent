@@ -134,7 +134,7 @@ def test_a_daemon_another_open_session_drives_survives_until_its_last_driver_clo
 
 def test_per_turn_browser_cleanup_leaves_the_daemon_of_an_open_session(harness):
     """cleanup_browser runs at the end of every turn (non-headed mode); the session goes on."""
-    from tools.browser_session_lifecycle import cleanup_browser
+    from browser.session_lifecycle import cleanup_browser
     pid = harness("session-a")
 
     cleanup_browser("session-a")
@@ -373,7 +373,7 @@ def test_a_killed_managed_worker_takes_its_daemon_with_it(tmp_path):
         f"d = subprocess.Popen([sys.executable, '-m', 'browser_harness.daemon'], cwd={str(tmp_path / 'pkgroot')!r},"
         " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,"
         " env=browser_use_cli._base_subprocess_env())\n"
-        f"open({str(runtime / 'bu.pid')!r}, 'w', encoding='utf-8').write(json.dumps({{'pid': d.pid}}))\n"  # windows-footgun: ok — a write
+        f"open({str(runtime / 'bu-default.pid')!r}, 'w', encoding='utf-8').write(json.dumps({{'pid': d.pid}}))\n"  # windows-footgun: ok — a write
         f"assert browser_use_cli._own_harness_daemon({{'BH_RUNTIME_DIR': {str(runtime)!r}}}) is True\n"
         "print(d.pid, flush=True)\n"
         "time.sleep(300)\n"

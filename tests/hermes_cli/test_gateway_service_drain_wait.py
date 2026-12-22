@@ -13,7 +13,7 @@ def test_service_handoff_drain_obeys_native_wait(tmp_path, monkeypatch, phase, w
     home.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setattr(runtime, '_update_fenced', lambda homes: False)
-    monkeypatch.setattr(runtime, '_starting_multiplexer_root', lambda home: None)
+    monkeypatch.setattr(runtime, '_starting_multiplexer_root', lambda home, **_: None)
     draining = []
     starts = []
     endpoint = GatewayEndpoint(
@@ -52,7 +52,7 @@ def test_failed_service_stays_a_real_failure_during_cron_wait(tmp_path, monkeypa
     home.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setattr(runtime, '_update_fenced', lambda homes: False)
-    monkeypatch.setattr(runtime, '_starting_multiplexer_root', lambda home: None)
+    monkeypatch.setattr(runtime, '_starting_multiplexer_root', lambda home, **_: None)
     monkeypatch.setattr(runtime, '_observe_replacing_stale', lambda *args: GatewayDiscovery('absent'))
 
     def failed(*args, **kwargs):
