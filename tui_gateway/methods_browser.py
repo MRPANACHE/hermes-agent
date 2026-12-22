@@ -93,10 +93,17 @@ def _connect_local_default(port: int, system: str, announce) -> str | None:
     return None
 
 
+def _reap_browsers() -> None:
+    """Close every browser for a backend switch, the daemons a still running sibling started included."""
+    from tools.browser_tool_lifecycle import cleanup_all_browsers
+    from tools.browser_use_cli import stop_harness_daemons
+    stop_harness_daemons()
+    cleanup_all_browsers()
+
+
 def _browser_connect(rid, params: dict) -> dict:
     import platform
     from hermes_cli.browser_connect import DEFAULT_BROWSER_CDP_URL
-    from tools.browser_tool_lifecycle import cleanup_all_browsers
     from urllib.parse import urlparse
     raw_url = params.get("url")
     if raw_url is not None and not isinstance(raw_url, str):
@@ -148,9 +155,9 @@ def _browser_connect(rid, params: dict) -> dict:
                       else parsed._replace(path="", params="", query="", fragment="").geturl())
         # Reap BEFORE publishing the new env (an in-flight tool call sees the old supervisor closed)
         # and AFTER (the default task's cached supervisor drains against the new URL).
-        cleanup_all_browsers()
+        _reap_browsers()
         os.environ["BROWSER_CDP_URL"] = normalized
-        cleanup_all_browsers()
+        _reap_browsers()
     except Exception as e:
         return _err(rid, 5031, str(e))
     return _ok(rid, {"connected": True, "url": normalized,
@@ -161,8 +168,7 @@ def _browser_disconnect(rid) -> dict:
     # Reap, drop the override, reap again — same swap window as ``_browser_connect``.
     def reap() -> None:
         with contextlib.suppress(Exception):
-            from tools.browser_tool_lifecycle import cleanup_all_browsers
-            cleanup_all_browsers()
+            _reap_browsers()
 
     reap()
     os.environ.pop("BROWSER_CDP_URL", None)
