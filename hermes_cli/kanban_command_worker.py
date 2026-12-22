@@ -74,7 +74,7 @@ def _child_env() -> dict[str, str]:
     from agent.delegation_context import (
         DELEGATED_CHILD_ENV_MARKER, is_dispatcher_owned_worker_context,
     )
-    from tools.environments.local import hermes_subprocess_env
+    from terminal_backends.local import hermes_subprocess_env
 
     env = hermes_subprocess_env(inherit_credentials=False)
     for key in list(env):

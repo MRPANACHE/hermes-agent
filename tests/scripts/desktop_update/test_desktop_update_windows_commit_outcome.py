@@ -62,11 +62,23 @@ def main():
     receipt = os.environ.get('HANDOFF_RECEIPT')   # this run's finalized receipt: outcome[,correlation]
     if receipt:
         outcome, correlation = (receipt.split(',') + [''])[:2]
-        path = Path(os.environ['HERMES_HOME']) / 'logs' / 'update_receipts' / 'latest.json'
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({'correlation_id': correlation or os.environ.get('HERMES_UPDATE_CORRELATION_ID'),
-                                    'outcome': outcome, 'finished_at': '2026-10-05T12:00:00+00:00'}, indent=2),
-                        encoding='utf-8')
+        receipt_dir = Path(os.environ['HERMES_HOME']) / 'logs' / 'update_receipts'
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        record = json.dumps({'correlation_id': correlation or os.environ.get('HERMES_UPDATE_CORRELATION_ID'),
+                             'outcome': outcome, 'finished_at': '2026-10-05T12:00:00+00:00'}, indent=2)
+        if os.environ.get('HANDOFF_PM_OVERWRITES_LATEST'):
+            (receipt_dir / 'latest-update.json').write_text(record, encoding='utf-8')
+            (receipt_dir / 'latest.json').write_text(
+                json.dumps({'kind': 'sync', 'outcome': 'ok', 'finished_at': '2026-10-05T12:00:01+00:00'}, indent=2),
+                encoding='utf-8',
+            )
+        elif os.environ.get('HANDOFF_OLD_PARENT_CLOSED'):   # new child left it open; a pre-PMF-01 parent closed it
+            open_copy = json.loads(record)
+            open_copy.update(outcome='running', finished_at=None)
+            (receipt_dir / 'latest-update.json').write_text(json.dumps(open_copy, indent=2), encoding='utf-8')
+            (receipt_dir / 'latest.json').write_text(record, encoding='utf-8')
+        else:
+            (receipt_dir / 'latest.json').write_text(record, encoding='utf-8')
         return int(os.environ.get('HANDOFF_EXIT', '0'))
     print('Update complete!', flush=True)
     return 0
@@ -75,7 +87,7 @@ if __name__ == '__main__':
 """
 
 
-def _handoff(tmp_path: Path, *args: str, verify: str = 'pass\n', timeout: int = 150, prepare=None, **env: str):
+def _handoff(tmp_path: Path, *args: str, verify: str = 'pass\n', timeout: int = 150, prepare=None, after_start=None, **env: str):
     install = tmp_path / 'checkout'
     publish_fixture_launcher(install, CLI)
     (install / 'hermes_cli/desktop_update_verify.py').write_text(verify, encoding='utf-8')
@@ -91,11 +103,17 @@ def _handoff(tmp_path: Path, *args: str, verify: str = 'pass\n', timeout: int = 
              'HANDOFF_CALLS': str(calls), 'PYTHONIOENCODING': 'utf-8', **env},
     )
     try:
+        if after_start is not None:
+            after_start(home, proc)
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True, check=False)
         out, _ = proc.communicate()
         pytest.fail(f'hand-off did not finish within {timeout}s: {out}')
+    finally:
+        if proc.poll() is None:
+            subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True, check=False)
+            proc.communicate()
     argv = [json.loads(line) for line in calls.read_text(encoding='utf-8-sig').splitlines()] if calls.exists() else []
     result_path = home / '.hermes-update-result.json'
     result = json.loads(result_path.read_text(encoding='utf-8-sig')) if result_path.is_file() else None

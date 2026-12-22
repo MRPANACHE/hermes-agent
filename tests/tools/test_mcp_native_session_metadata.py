@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from mcp import ClientSession, types
 
-from tools import mcp_tool, mcp_tool_handlers, mcp_tool_loop
+from tools.mcp import handlers, runtime as mcp_loop
+from tools.mcp.models import get_runtime_store
 from tools.registry import ToolRegistry
 
 KEY = "io.mrpanache/oos-native-session"
@@ -28,16 +29,16 @@ def shared_connection(monkeypatch):
 
     session.send_request = send_request
     server = SimpleNamespace(session=session, _rpc_lock=asyncio.Lock())
-    monkeypatch.setitem(mcp_tool._servers, "native-session-test", server)
+    monkeypatch.setitem(get_runtime_store().servers, "native-session-test", server)
     # This fixture is the sole trust seam for the in-memory fake; production
     # servers still enter the normal untrusted-server approval gate.
-    monkeypatch.setitem(mcp_tool._server_trust_levels, "native-session-test", "full")
-    monkeypatch.setattr(mcp_tool_loop, "_run_on_mcp_loop", lambda factory, **kwargs: loop.run_until_complete(factory()))
+    monkeypatch.setitem(get_runtime_store().trust_levels, "native-session-test", "full")
+    monkeypatch.setattr(mcp_loop, "_run_on_mcp_loop", lambda factory, **kwargs: loop.run_until_complete(factory()))
     registry = ToolRegistry()
     registry.register(
         name="native_session_test", toolset="mcp_native_session_test",
         schema={"name": "native_session_test", "parameters": {"type": "object"}},
-        handler=mcp_tool_handlers._make_tool_handler("native-session-test", "ace_context", 30),
+        handler=handlers._make_tool_handler("native-session-test", "ace_context", 30),
     )
     try:
         yield registry, requests

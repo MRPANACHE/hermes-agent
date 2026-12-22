@@ -239,7 +239,7 @@ def test_profile_without_command_keeps_native_agent_argv(spawn_env):
     assert captured["cmd"] != SUPERVISOR
     # Agent workers now submit through the native owner-authority client;
     # direct commands still use the separate command-worker supervisor.
-    assert captured["cmd"][1:] == ["-m", "hermes_cli.kanban_worker_client"]
+    assert captured["cmd"][1:] == ["-P", "-m", "hermes_cli.kanban_worker_client"]
     assert captured["env"]["HERMES_KANBAN_TASK"] == "t_worker_cmd"
     assert captured["env"]["HERMES_HOME"] == str(root / "profiles" / "engine")
 
@@ -260,7 +260,7 @@ def test_profile_without_command_uses_isolated_native_owner_client_environment(
 
     assert "OPENAI_API_KEY" not in captured["env"]
     assert "NATIVE_WORKER_SENTINEL" not in captured["env"]
-    assert captured["cmd"][1:] == ["-m", "hermes_cli.kanban_worker_client"]
+    assert captured["cmd"][1:] == ["-P", "-m", "hermes_cli.kanban_worker_client"]
     assert captured["env"]["HERMES_HOME"] == str(root / "profiles" / "engine")
     assert captured["env"]["HERMES_GATEWAY_LOCK_DIR"] == host_lock_dir
 
