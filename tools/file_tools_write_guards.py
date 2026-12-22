@@ -385,21 +385,31 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     return timed_out if timed else denied
 
 
-def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:
+def _check_protected_instruction_write(paths: list[str], task_id: str = "default",
+                                       moves: tuple[tuple[str, str], ...] = ()) -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
-    the ENTIRE multi-file patch (one prompt, all-or-nothing)."""
+    the ENTIRE multi-file patch (one prompt, all-or-nothing). ``moves``: the (source, destination) pairs of
+    a patch, whose paths are in ``paths`` too."""
     enabled, extra = _protected_instruction_config()
     if not enabled:
         return None
     # A working copy for a PR that is no live instruction source needs no approval (operator decision
     # 2026-11-23); every other path, mixed patches included, keeps asking.
+    def reason_for(path: str) -> str | None:
+        return _protected_instruction_reason(path, task_id, enabled=enabled, extra_patterns=extra)
+
+    # A move passes only with BOTH ends in a PR working copy. One that crosses that boundary asks as a whole.
+    crossing: set[str] = set()
+    for src, dst in moves:
+        if (reason_for(src) or reason_for(dst)) and not (
+                pr_worktree_write_allowed(src, task_id) and pr_worktree_write_allowed(dst, task_id)):
+            crossing.update((src, dst))
     reasons = []
     for p in paths:
         # A ``.git`` entry or ``.git/worktrees`` path is the evidence that a directory is a worktree: always asks.
         if registration := registration_write_reason(p, task_id):
             reasons.append(registration)
-        elif ((reason := _protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra))
-              and not pr_worktree_write_allowed(p, task_id)):
+        elif (reason := reason_for(p)) and (p in crossing or not pr_worktree_write_allowed(p, task_id)):
             reasons.append(reason)
     if not reasons:
         return None

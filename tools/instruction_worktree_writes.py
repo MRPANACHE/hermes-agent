@@ -17,10 +17,16 @@ It says yes only when ALL of these hold, judged on the path as written and on it
   (``registration_write_reason``);
 * that worktree lies inside a scratch root: ``~/tmp``, ``~/<name>-wt`` or the Hermes runner's kanban workspaces;
 * the path is not under a protected location (below) and no worktree root above it is a main checkout;
+* the file is not the real target of a live instruction (a symlink from a live directory into the worktree);
 * an existing target is not hardlinked.
 
-Protected locations: system trees, the account's tool homes, every Hermes profile under ``~/.hermes/profiles``
-WITH the target of a profile symlink, the active Hermes home and the workspaces named in the live-source list.
+Protected locations: system trees, the account's tool homes, every Hermes profile (nested ones too) WITH the
+target of a profile symlink, the active Hermes home and the workspaces named in the live-source list.
+
+Live directories, whose instruction files are followed to their real target: every account home and each of
+its direct subdirectories except ``~/tmp`` (``~/.claude``, ``~/.codex``, main checkouts), every profile, the
+Hermes homes, the listed workspaces, and the ``.claude`` directory of each. Only the directory itself is
+listed, never its tree: a symlink deeper inside a checkout or profile is not seen.
 
 Anything else, an unreadable live-source list included, answers no and the gate asks as before. Nothing
 here reads the environment: ``HOME`` or a flag cannot move a boundary, only files owned by root can.
@@ -40,6 +46,8 @@ a shell that actively rebuilds the worktree around the write. Linux only: elsewh
 """
 
 import contextlib
+import errno
+import fnmatch
 import json
 import os
 import secrets
@@ -142,18 +150,57 @@ def _in_runner_workspace(path: str, hermes_tree: str) -> bool:
 
 
 def _profile_trees(homes: set[str]) -> list[str]:
-    """Realpath of every Hermes profile of the given homes, a profile that is a symlink included: the symlink
-    target (a scratch directory) is as live as ``~/.hermes/profiles/<name>`` itself. A profile list that exists
-    but cannot be read raises: the caller then asks."""
-    trees = []
-    for home in homes:
-        profiles = os.path.join(home, ".hermes", "profiles")
+    """Realpath of every Hermes profile, nested ones (``profiles/a/profiles/b``) and symlink targets included:
+    the target of a profile symlink (a scratch directory) is as live as ``~/.hermes/profiles/<name>`` itself.
+    A profile list that exists but cannot be read raises: the caller then asks."""
+    pending = [os.path.join(home, ".hermes") for home in homes] + _hermes_trees()
+    trees: set[str] = set()
+    while pending:
+        profiles = os.path.join(pending.pop(), "profiles")
         try:
             names = os.listdir(profiles)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
-        trees.extend(os.path.realpath(os.path.join(profiles, name)) for name in names)
-    return trees
+        for name in names:
+            tree = os.path.realpath(os.path.join(profiles, name))
+            if tree not in trees:
+                trees.add(tree)
+                pending.append(tree)
+    return list(trees)
+
+
+def _instruction_targets(workspaces: list[str], homes: set[str]) -> set[str]:
+    """Realpath of every instruction file that sits in a live directory: where a live symlink really leads.
+
+    Lists those directories only, no trees, so a write stays quick. An unreadable live directory raises (the
+    caller then asks); an unreadable subdirectory of a home is skipped, its account cannot load it either."""
+    from tools.file_tools_write_guards import _PROTECTED_INSTRUCTION_BASENAMES, _protected_instruction_config
+
+    patterns = [pattern.lower() for pattern in _protected_instruction_config()[1]]
+    targets: set[str] = set()
+
+    def collect(directory: str) -> None:
+        for place in (directory, os.path.join(directory, ".claude")):
+            try:
+                with os.scandir(place) as entries:
+                    for entry in entries:
+                        name = entry.name.casefold()
+                        if (name in _PROTECTED_INSTRUCTION_BASENAMES
+                                or any(fnmatch.fnmatch(entry.name.lower(), p) for p in patterns)):
+                            targets.add(os.path.realpath(entry.path))
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+
+    hermes = [os.path.join(home, ".hermes") for home in homes] + _hermes_trees()
+    for directory in {*homes, *workspaces, *hermes, *_profile_trees(homes)}:
+        collect(directory)
+    for home in homes:
+        with os.scandir(home) as entries:
+            subdirectories = [e.path for e in entries if e.name != _ACCOUNT_SCRATCH and os.path.isdir(e.path)]
+        for directory in subdirectories:
+            with contextlib.suppress(PermissionError):
+                collect(directory)
+    return targets
 
 
 def _protected_location(path: str, workspaces: list[str], homes: set[str]) -> bool:
@@ -289,7 +336,7 @@ def _acceptable_location(path: str, workspaces: list[str]) -> bool:
             return False  # ~/<repo>: where the agents' main checkouts live, listed or not
         if root in workspaces:
             return False
-    return True
+    return path not in _instruction_targets(workspaces, homes)
 
 
 def _not_hardlinked(real: str) -> bool:
@@ -357,7 +404,7 @@ def _allowed(filepath: str, task_id: str) -> bool:
     # fails here) and where it really lands (a working-copy name that points at a live file fails there).
     written = os.path.normpath(os.path.join(str(_resolve_base_dir(task_id)), _expand_tilde(filepath)))
     real = os.path.realpath(str(_resolve_path_for_task(filepath, task_id)))
-    if not (_acceptable_location(written, workspaces) and _acceptable_location(real, workspaces)
+    if not (all(_acceptable_location(spelling, workspaces) for spelling in {written, real})
             and _not_hardlinked(real)):
         return False
     grants = _grants()
@@ -412,10 +459,12 @@ def _pinned_parent(path: str, *, create: bool):
         opened = parts[:len(parts) - 1 - len(missing)]
         if os.readlink(f"/proc/self/fd/{fds[-1]}") != os.sep + os.sep.join(opened):
             raise _Refused("a directory of the path was moved")
-        if not _acceptable_location(path, workspaces) or not _not_hardlinked_entry(fds[-1], parts[-1]):
-            raise _Refused("the path is no longer in a PR working copy that is not a live instruction source")
+        if not _acceptable_location(path, workspaces):
+            raise _Refused("the path is not in a PR working copy, or is a live instruction source")
+        if not _not_hardlinked_entry(fds[-1], parts[-1]):
+            raise _Refused("the file is hardlinked")
         if missing and not create:
-            raise FileNotFoundError(path)
+            raise FileNotFoundError(errno.ENOENT, "its directory does not exist", path)
         for part in missing:
             os.mkdir(part, 0o777, dir_fd=fds[-1])
             fds.append(os.open(part, _DIR_FLAGS, dir_fd=fds[-1]))
@@ -492,7 +541,7 @@ def pinned_move(src: str, dst: str) -> str | None:
         with _pinned_parent(src, create=False) as (src_fd, src_name), _pinned_parent(dst, create=False) as (dst_fd, dst_name):
             os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
     except _Refused as exc:
-        return _refusal(f"{src} -> {dst}", exc)
+        return f"Refused to move {src} -> {dst}: {exc}. Nothing was moved."
     except OSError as exc:
-        return f"{exc.strerror or exc}: {src} -> {dst}"
+        return f"{exc.strerror or exc}: {exc.filename or src}"
     return None
