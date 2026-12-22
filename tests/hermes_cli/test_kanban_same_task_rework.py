@@ -66,6 +66,7 @@ def test_plain_pr_duplicate_remains_guarded(conn):
 def test_auth_guard_still_precedes_rework(conn):
     tid = rework(conn)
     conn.execute("UPDATE tasks SET last_failure_error='authentication failed' WHERE id=?", (tid,))
+    conn.execute("UPDATE task_runs SET error='authentication failed' WHERE id=(SELECT MAX(id) FROM task_runs WHERE task_id=?)", (tid,))
     conn.commit()
     assert kb.check_respawn_guard(conn, tid) == "blocker_auth"
 

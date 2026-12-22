@@ -102,6 +102,7 @@ class ReadyAdmission(unittest.TestCase):
     def test_auth_still_precedes_admission(self):
         self.admit()
         self.conn.execute('UPDATE tasks SET last_failure_error=? WHERE id=?', ('authentication failed', self.tid))
+        self.conn.execute("UPDATE task_runs SET error='authentication failed' WHERE id=?", (self.run,))
         self.conn.commit()
         self.assertEqual(kb.check_respawn_guard(self.conn, self.tid), 'blocker_auth')
         self.assertIsNone(kb.claim_task(self.conn, self.tid))

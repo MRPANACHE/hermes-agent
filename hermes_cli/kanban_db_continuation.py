@@ -418,7 +418,7 @@ def _initial_parent_pr_reference(
     to a linked parent's latest completed run, by its original owner, before
     completion. No state is changed; the ordinary claim still owns admission.
     """
-    from hermes_cli.kanban_db_dispatch import _RESPAWN_GUARD_PR_URL_RE
+    from hermes_cli.kanban_db_respawn_guard import _RESPAWN_GUARD_PR_URL_RE
     task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if (not task or task["status"] != "ready" or task["started_at"] is not None
             or task["claim_lock"] is not None or task["current_run_id"] is not None
