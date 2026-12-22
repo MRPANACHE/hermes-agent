@@ -122,6 +122,13 @@ class TestTerminatePidRoutingOnWindows:
             result.stdout = ""
             return result
 
+        wait_timeout = 0x102
+        kernel32 = SimpleNamespace(
+            OpenProcess=MagicMock(return_value=0x1234),
+            WaitForSingleObject=MagicMock(return_value=wait_timeout),
+            CloseHandle=MagicMock(return_value=1),
+        )
+        monkeypatch.setattr(status_taskkill.ctypes, "windll", SimpleNamespace(kernel32=kernel32))
         monkeypatch.setattr(status.subprocess, "run", fake_run)
         monkeypatch.setattr(status, "_get_process_start_time", lambda pid: 123456)
         with pytest.raises(OSError, match="cannot be terminated"):
@@ -357,7 +364,7 @@ class TestSubprocessCompatHelpers:
 
 
 # ---------------------------------------------------------------------------
-# tools/environments/local.py Windows temp dir & PATH injection
+# terminal_backends/local.py Windows temp dir & PATH injection
 # ---------------------------------------------------------------------------
 
 
@@ -369,7 +376,7 @@ class TestLocalEnvironmentWindowsTempDir:
         """Linux/macOS behaviour MUST be unchanged — return / tmp or
         tempfile.gettempdir()-derived POSIX path.  This is the 'do no harm'
         test — regressions here break every Unix user's terminal tool."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd="/tmp", timeout=10, env={})
         tmp_dir = env.get_temp_dir()
@@ -389,7 +396,7 @@ class TestLocalEnvironmentPathInjectionGated:
         (``;``-separated, drive-lettered) comes back untouched. On Linux the
         old ``_IS_WINDOWS`` patch made the function return early without ever
         meeting a genuine Windows PATH."""
-        from tools.environments.local import _append_missing_sane_path_entries
+        from terminal_backends.local import _append_missing_sane_path_entries
 
         path = r"C:\Windows\System32;C:\Program Files\Git\bin"
         assert _append_missing_sane_path_entries(path) == path
