@@ -53,6 +53,9 @@ class _FakePage:
     def focus_page(self, origin: str, accept=None) -> dict:
         return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href, "session_id": "S1"}
 
+    def focus_frame(self, origins: list[str], accept=None) -> dict:
+        return {"ok": False, "error": "no frame"}  # one tab, no cross-origin frames
+
     def current_page_session(self) -> str:
         return "S1"
 

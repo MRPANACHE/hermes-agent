@@ -114,6 +114,13 @@ Hardening invariants — each guards a real failure; don't weaken without answer
   payload, and only then drops the marker: a source-update relaunch (`-I`, no `PYTHONPATH`) or a
   post-restore re-exec must replay the whole worker, never land after the ack with the payload
   gone and no dependency boot.
+- **The external worker's exit is bounded.** A non-daemon thread that never returns (a script
+  job's helper, an abandoned executor thread) makes interpreter exit join it forever, holding the
+  profile's `state.db`. `cron/scheduler_worker_exit.py` keeps the normal `SystemExit` but,
+  `EXIT_GRACE_SECONDS` after the payload returns, logs the blocking threads, drains the log queue
+  and `os._exit`s with the same code. On this line agent jobs run in the gateway
+  (`run_canonical_job`), so the worker's own wait for the receipt is not bounded by it. The
+  in-process gateway path never reaches it.
 - Cron sessions pass `skip_memory=True`; memory providers intentionally do not run during cron.
 - Cron execution has its own session. Eligible continuable deliveries may mirror or seed the
   reply-facing conversation: origin, origin-less home fallback, user-written bare-platform home,

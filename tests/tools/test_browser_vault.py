@@ -844,6 +844,9 @@ class TestBrowserVaultTools:
             def focus_page(self, origin, accept=None):
                 return {"ok": False, "error": "no open page"}
 
+            def focus_frame(self, origins, *, accept=None, timeout=10.0):
+                return {"ok": False, "error": "no matching frame"}
+
             def evaluate_runtime(self, expression, **kwargs):
                 out = super().evaluate_runtime(expression, **kwargs)
                 if "location.href" in expression:
