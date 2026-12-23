@@ -87,6 +87,43 @@ def test_cross_process_init_lock_uses_windows_byte_range_lock(tmp_path, monkeypa
     ]
 
 
+def _forget_initialized(monkeypatch):
+    """Make the next connect() behave like the first one of a new process."""
+    monkeypatch.setattr(kbc, "_INITIALIZED_PATHS", set())
+    monkeypatch.setattr(kbc, "_INITIALIZED_FILES", {})
+
+
+def test_second_process_init_leaves_schema_untouched(kanban_home, monkeypatch):
+    """A new process must not bump the schema cookie: every other process would re-initialize."""
+    path = kb.kanban_db_path()
+    resolved = str(path.resolve())
+    with kbc.connect_closing() as conn:
+        before = conn.execute("PRAGMA schema_version").fetchone()[0]
+        with monkeypatch.context() as other_process:
+            _forget_initialized(other_process)
+            kbc.connect().close()
+            assert resolved in kbc._INITIALIZED_PATHS  # the full init path really ran
+        assert conn.execute("PRAGMA schema_version").fetchone()[0] == before
+        assert kbc._is_initialized_file(path, resolved, conn)
+
+
+def test_drifted_idempotency_index_is_rebuilt_unique(kanban_home, monkeypatch):
+    """The older non-unique index is still replaced, after retiring duplicate keys."""
+    with kbc.connect_closing() as conn:
+        kb.create_task(conn, title="first", idempotency_key="same")
+        second = kb.create_task(conn, title="second")
+        conn.execute("DROP INDEX idx_tasks_idempotency")
+        conn.execute("CREATE INDEX idx_tasks_idempotency ON tasks(idempotency_key)")
+        conn.execute("UPDATE tasks SET idempotency_key = 'same' WHERE id = ?", (second,))
+    _forget_initialized(monkeypatch)
+    with kbc.connect_closing() as conn:
+        assert kbc._index_sql(conn, "idx_tasks_idempotency").startswith("CREATE UNIQUE INDEX")
+        active = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE idempotency_key = 'same' AND status != 'archived'"
+        ).fetchone()[0]
+        assert active == 1
+
+
 def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
     """Legacy DBs missing additive indexed columns must migrate cleanly.
 
