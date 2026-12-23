@@ -1,14 +1,11 @@
-"""A PR working copy may take instruction-file writes without approval; live instruction sources may not.
+"""Protected instruction writes require approval; eligible PR worktree paths also remain pinned."""
 
-Operator decision 2026-11-23: agents change AGENTS.md / SOUL.md in a repo working copy for a PR without
-approval per write. The live instructions (profile homes, the account's own files, the main checkouts agents
-read from) keep the always-ask gate. Every "asks" case here is a way the allowance could leak.
-"""
-
+import asyncio
 import json
 import os
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -342,21 +339,20 @@ def unattended(world, monkeypatch):
     return world
 
 
-def test_unattended_write_into_a_worktree_goes_through(unattended):
+def test_unattended_write_into_a_worktree_is_refused(unattended):
     from tools.file_tools import write_file_tool
 
     target = _worktree(unattended) / "deploy" / "SOUL.md"
     result = json.loads(write_file_tool(str(target), "changed for a PR\n"))
-    assert "error" not in result, result
-    assert target.read_text() == "changed for a PR\n"
+    assert "no interactive user or gateway is present" in result["error"]
+    assert not target.exists()
 
 
 def test_unattended_write_to_live_files_is_refused_and_leaves_them_alone(unattended):
     from tools.file_tools import write_file_tool
 
-    # (A profile home's own SOUL.md is judged by the release's existing home rules, not by this module;
-    # test_live_profile_soul_asks covers what this module says about it.)
-    for target in (unattended["main"] / "AGENTS.md", unattended["home"] / "CLAUDE.md"):
+    for target in (unattended["main"] / "AGENTS.md", unattended["home"] / "CLAUDE.md",
+                   unattended["profile"] / "SOUL.md"):
         before = target.read_text()
         result = json.loads(write_file_tool(str(target), "injected\n"))
         assert "no interactive user or gateway is present" in result["error"], target
@@ -373,6 +369,97 @@ def test_patch_touching_a_worktree_and_a_live_file_is_refused_as_a_whole(unatten
     result = json.loads(patch_tool(mode="patch", patch=diff))
     assert "no interactive user or gateway is present" in result["error"]
     assert wt_file.read_text() == "live\n" and live.read_text() == "live claude\n"
+
+
+@pytest.mark.asyncio
+async def test_gateway_card_approves_only_one_exact_worktree_edit(world, tmp_path, monkeypatch):
+    from gateway.session_authority import LiveSession, SessionAuthority
+    from gateway.session_controls import AuthorityConnection
+    from hermes_state import SessionDB
+    from hermes_state_runtime import admit_session_input, begin_runtime_epoch, claim_session_input
+    from tools.approval import register_gateway_notify, unregister_gateway_notify
+    from tools.approval_context import reset_current_session_key, set_current_session_key
+
+    monkeypatch.setattr("tools.approval_context._get_approval_timeout", lambda: 3)
+    sid, route = "worktree-test-session", "worktree-test-route"
+    live_targets = [world["main"] / "AGENTS.md", world["profile"] / "SOUL.md"]
+    live_before = [p.read_bytes() for p in live_targets]
+    target = _worktree(world) / "sub" / "SOUL.md"
+    target.parent.mkdir()
+    target.write_text("fixture\n")
+    assert _allowed(target)
+
+    with SessionDB(db_path=tmp_path / "gateway.db") as db:
+        db.create_session(sid, source="test")
+        epoch = begin_runtime_epoch(db, instance_id="test")
+        owner = SessionAuthority(SimpleNamespace(_draining=False), profile_id="fixture", instance_id="test",
+                                 db=db, epoch=epoch)
+        live = owner.sessions[sid] = LiveSession(None, route)
+        viewer = AuthorityConnection(owner, object(), {"user_id": "fixture-operator"})
+        live.subscribers[viewer.actor.transport_id] = viewer.actor
+        admit_session_input(db, epoch=epoch, principal_id=viewer.actor.subject, session_id=sid,
+                            request_id="fixture-turn", payload={"text": "Edit the fixture"})
+        generation = claim_session_input(db, epoch=epoch, session_id=sid)["generation"]
+        card_ready = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def notify(data):
+            owner.register_approval(sid, generation, route, data)
+            loop.call_soon_threadsafe(card_ready.set)
+
+        async def rpc(method, **params):
+            return await viewer.dispatch({"id": 1, "method": method, "params": {"session_id": sid, **params}})
+
+        async def card_or_fail(edit):
+            signal = asyncio.create_task(card_ready.wait())
+            try:
+                await asyncio.wait((signal, edit), return_when=asyncio.FIRST_COMPLETED, timeout=5)
+                assert signal.done() and not edit.done(), "protected tool completed without a waiting card"
+            finally:
+                signal.cancel()
+            card_ready.clear()
+            pending = (await rpc("approval.pending"))["result"]["approvals"]
+            assert len(pending) == 1
+            assert pending[0]["choices"] == ["once", "deny"]
+            assert str(target) in pending[0]["command"]
+            return pending[0]
+
+        register_gateway_notify(route, notify)
+        token = set_current_session_key(route)
+        edits = []
+        try:
+            for value in ("first", "second"):
+                edit = asyncio.create_task(asyncio.to_thread(
+                    _tools().patch_tool, path=str(target), old_string="fixture" if value == "first" else "first",
+                    new_string=value))
+                edits.append(edit)
+                card = await card_or_fail(edit)
+                if value == "first":
+                    first = card
+                    assert target.read_bytes() == b"fixture\n"
+                    reply = await rpc("approval.respond", execution_generation=generation + 1,
+                                      prompt_id=first["request_id"], choice="once")
+                    assert "error" in reply and target.read_bytes() == b"fixture\n"
+                    reply = await rpc("approval.respond", execution_generation=generation,
+                                      prompt_id=first["request_id"], choice="always")
+                    assert "error" in reply and target.read_bytes() == b"fixture\n"
+                    reply = await rpc("approval.respond", execution_generation=generation,
+                                      prompt_id=first["request_id"], choice="once")
+                    assert reply["result"]["status"] == "resolved"
+                    assert "error" not in json.loads(await edit)
+                else:
+                    assert card["request_id"] != first["request_id"] and card["command"] != first["command"]
+                    reply = await rpc("approval.respond", execution_generation=generation,
+                                      prompt_id=first["request_id"], choice="once")
+                    assert reply["result"]["status"] == "already_resolved"
+                    assert "Silence is not consent" in json.loads(await edit)["error"]
+                assert target.read_bytes() == b"first\n"
+            assert [p.read_bytes() for p in live_targets] == live_before
+        finally:
+            reset_current_session_key(token)
+            unregister_gateway_notify(route)
+            await asyncio.gather(*edits, return_exceptions=True)
+            await viewer.close()
 
 
 # ── gap 1: a swap between the check and the write ───────────────────────────────────────────────
@@ -440,10 +527,10 @@ def _v4a(body):
 
 
 @pytest.fixture
-def swapworld(unattended):
+def swapworld(approvals):
     """A worktree whose AGENTS.md and sub/SOUL.md hold EXACTLY the text of a live file each: the swapped-in live
     file then passes the per-file staleness check and the only thing left to stop the write is the pinned write."""
-    world = unattended
+    world = approvals["world"]
     wt = _worktree(world)
     live_file = world["main"] / "AGENTS.md"  # "live\n", the same text the worktree copy holds
     (wt / "sub").mkdir()
@@ -586,24 +673,26 @@ def test_symlink_inside_the_worktree_is_written_through_to_its_in_tree_target(sw
     assert (wt / "real.md").read_text() == "INJECTED\n" and (wt / "AGENTS.md").is_symlink()
 
 
-def test_a_granted_path_is_never_written_unpinned_when_the_directory_is_a_symlink_from_the_start(swapworld):
+def test_link_to_live_directory_is_refused_without_approval(swapworld, approvals):
     wt, live_dir = swapworld["wt"], swapworld["live_dir"]
     _dir_to_symlink(wt / "sub", live_dir)
     before = _stat_all(live_dir / "SOUL.md")
-    FILE_OPS["write_file"](wt / "sub" / "SOUL.md")()
+    approvals["answer"] = "denied"
+    assert "denied" in FILE_OPS["write_file"](wt / "sub" / "SOUL.md")()["error"]
     assert _stat_all(live_dir / "SOUL.md") == before
 
 
-def test_the_gate_itself_lets_a_worktree_through_and_asks_for_the_rest(unattended):
+def test_the_gate_itself_asks_for_worktree_and_live_instruction_files(unattended):
     """The gate (``_check_protected_instruction_write``), not only the helper: what it passes and what it asks."""
     import tools.file_tools_write_guards as guards
 
     wt = _worktree(unattended)
     live = unattended["home"] / "CLAUDE.md"
-    assert guards._check_protected_instruction_write([str(wt / "AGENTS.md")]) is None
-    for asked in ([str(wt / ".git")], [str(unattended["main"] / ".git" / "worktrees" / wt.name / "gitdir")],
+    for asked in ([str(wt / "AGENTS.md")], [str(wt / ".git")],
+                  [str(unattended["main"] / ".git" / "worktrees" / wt.name / "gitdir")],
                   [str(live)], [str(wt / "AGENTS.md"), str(live)], [str(wt / "AGENTS.md"), str(wt / ".git")]):
-        assert "no interactive user or gateway is present" in guards._check_protected_instruction_write(asked), asked
+        refusal = guards._check_protected_instruction_write(asked, edit=("fixture",))
+        assert "no interactive user or gateway is present" in refusal, asked
 
 
 # ── gap 2: a planted .git or registration cannot open a live directory ──────────────────────────
@@ -811,7 +900,7 @@ def approvals(unattended, monkeypatch):
 
     state = {"asked": [], "answer": None}
 
-    def ask(reasons, task_id="default"):
+    def ask(reasons, task_id="default", *, proposal=None):
         state["asked"].append(list(reasons))
         return state["answer"]
 
@@ -851,12 +940,12 @@ def test_a_patch_with_a_refused_move_applies_none_of_its_steps(approvals, direct
     assert src.exists() and not dst.exists() and not (wt / "new").exists()
 
 
-def test_a_move_inside_the_working_copy_does_not_ask(approvals):
+def test_a_move_inside_the_working_copy_also_asks(approvals):
     wt = _worktree(approvals["world"])
     result = _with_file_tools(_tools().patch_tool, mode="patch",
                               patch=_v4a(f"*** Move File: {wt}/AGENTS.md -> {wt}/notes.md\n"))
     assert not result.get("error"), result
-    assert not approvals["asked"] and (wt / "notes.md").exists()
+    assert len(approvals["asked"]) == 1 and (wt / "notes.md").exists()
 
 
 def test_a_failed_move_names_its_real_cause(approvals):

@@ -13,6 +13,8 @@ whole-file overwrite of content this task never saw or that changed since.
 import contextlib
 import fnmatch
 import functools
+import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -25,24 +27,23 @@ from tools.binary_extensions import (
     is_sqlite_sidecar,
 )
 from tools.file_tools_paths import (
-    _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
+    _expand_tilde, _resolve_entry_for_task, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.file_tools_read_tracking import _has_full_write_baseline, _is_own_blind_patch, _read_mtime_drifted
 import itertools
 import logging
 
 logger = logging.getLogger(__name__)
 
-# The PR-working-copy allowance lives in its own module, and this module is imported by the file tools: a helper
-# that cannot load must not take write_file and patch out of the session. Then ONLY the allowance lapses: every
-# instruction-file write asks, as before the allowance existed, and the log says so.
+# Pinned PR-working-copy writes use a separate helper. It cannot grant approval:
+# a helper import failure must not take out the file tools or disable the approval gate.
 try:
     from tools.instruction_worktree_writes import (
         granted_path as instruction_granted_path, grant_scope as _instruction_grant_scope,
         pr_worktree_write_allowed, registration_write_reason)
 except Exception as _helper_error:  # health: allow BLE001 -- any load failure must degrade to "ask"
     logger.warning(
-        "instruction_worktree_writes did not load (%s: %s): writes to instruction files in a PR working copy "
-        "ask for approval again until it is repaired", type(_helper_error).__name__, _helper_error)
+        "instruction_worktree_writes did not load (%s: %s): PR working-copy pinning unavailable",
+        type(_helper_error).__name__, _helper_error)
 
     def pr_worktree_write_allowed(filepath: str, task_id: str = "default") -> bool:
         return False
@@ -58,7 +59,7 @@ except Exception as _helper_error:  # health: allow BLE001 -- any load failure m
 
 
 def instruction_grants(func):
-    """Decorator for write_file / patch: paths the PR-working-copy allowance grants live for this call only."""
+    """Keep the PR-working-copy path pins within this file-tool call."""
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         with _instruction_grant_scope():
@@ -304,7 +305,8 @@ _APPROVAL_UNAVAILABLE = "requires approval but the approval subsystem is unavail
 _NO_HUMAN = "requires approval but no interactive user or gateway is present to approve it."
 
 
-def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default") -> str | None:
+def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default", *,
+                                            proposal: str | None = None) -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
@@ -316,7 +318,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         f"Write to protected agent-instruction file(s): {targets}. "
         "These files steer future agent behavior; approval is always "
         "required (not bypassed by auto-approve).")
-    display = f"<write to {targets}>"
+    display = proposal or f"<write to {targets}>"
     blocked = (
         f"BLOCKED: write to protected agent-instruction file(s) ({targets}) "
         "{why} The user has NOT consented to this write. Do NOT retry it or "
@@ -384,41 +386,59 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
             return blocked.format(why="approval prompt could not be delivered or was not answered "
                                       f"({getattr(choice, 'cause', 'no answer')}).")
         timed = choice == "timeout"
-    # Any tapped scope is a one-operation grant; nothing is persisted.
-    if not timed and choice in {"once", "session", "always"}:
+    # Other surfaces must not turn a scope response into approval for this edit.
+    if not timed and choice == "once":
         return None
     return timed_out if timed else denied
 
 
 def _check_protected_instruction_write(paths: list[str], task_id: str = "default",
-                                       moves: tuple[tuple[str, str], ...] = ()) -> str | None:
+                                       moves: tuple[tuple[str, str], ...] = (), *,
+                                       edit: tuple, entry_paths: list[str] | None = None) -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
     the ENTIRE multi-file patch (one prompt, all-or-nothing). ``moves``: the (source, destination) pairs of
     a patch, whose paths are in ``paths`` too."""
     enabled, extra = _protected_instruction_config()
     if not enabled:
         return None
-    # A working copy for a PR that is no live instruction source needs no approval (operator decision
-    # 2026-11-23); every other path, mixed patches included, keeps asking.
-    def reason_for(path: str) -> str | None:
-        return _protected_instruction_reason(path, task_id, enabled=enabled, extra_patterns=extra)
-
-    # A move passes only with BOTH ends in a PR working copy. One that crosses that boundary asks as a whole.
-    crossing: set[str] = set()
-    for src, dst in moves:
-        if (reason_for(src) or reason_for(dst)) and not (
-                pr_worktree_write_allowed(src, task_id) and pr_worktree_write_allowed(dst, task_id)):
-            crossing.update((src, dst))
-    reasons = []
-    for p in paths:
-        # A ``.git`` entry or ``.git/worktrees`` path is the evidence that a directory is a worktree: always asks.
-        if registration := registration_write_reason(p, task_id):
-            reasons.append(registration)
-        elif (reason := reason_for(p)) and (p in crossing or not pr_worktree_write_allowed(p, task_id)):
-            reasons.append(reason)
+    instruction_reasons = {p: _protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra)
+                           for p in paths}
+    reasons = [reason for p in paths
+               if (reason := registration_write_reason(p, task_id) or instruction_reasons[p])]
     if not reasons:
         return None
-    return _request_protected_instruction_approval(reasons, task_id)
+
+    def targets():
+        return tuple(str(_resolve_path_for_task(p, task_id)) for p in paths) + tuple(
+            str(_resolve_entry_for_task(p, task_id)) for p in entry_paths or ())
+
+    try:
+        checked = targets()
+    except (OSError, ValueError, RuntimeError):
+        return "BLOCKED: cannot resolve the targets of the protected edit for approval."
+
+    # Registratie pint het schrijfpunt, maar is geen toestemming. Een move die
+    # de werkmapgrens kruist blijft op zijn bestaande, beoordeelde schrijfpad.
+    move_ends = {p for pair in moves for p in pair}
+    for src, dst in moves:
+        if (instruction_reasons[src] or instruction_reasons[dst]) and pr_worktree_write_allowed(src, task_id):
+            pr_worktree_write_allowed(dst, task_id)
+    for p in paths:
+        if p not in move_ends and instruction_reasons[p]:
+            pr_worktree_write_allowed(p, task_id)
+
+    # Toon de volledige doelset en onderscheid voorstellen zonder bestandsinhoud te lekken.
+    fingerprint = hashlib.sha256(json.dumps((edit, checked)).encode()).hexdigest()
+    display_paths = ", ".join(json.dumps(p) for p in dict.fromkeys(checked))
+    proposal = f"Protected {edit[0]}: {display_paths} (proposal SHA-256: {fingerprint})"
+    if refusal := _request_protected_instruction_approval(reasons, task_id, proposal=proposal):
+        return refusal
+    try:
+        if targets() == checked:
+            return None
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return "BLOCKED: the targets of the protected edit changed while waiting for approval."
 
 
 def _check_approval_required_write(paths: list[str], task_id: str = "default") -> str | None:
