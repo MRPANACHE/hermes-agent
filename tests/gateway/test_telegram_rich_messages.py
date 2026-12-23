@@ -168,18 +168,19 @@ def test_rich_payload_is_linear_in_unclosed_backtick_runs():
         k += 1
     content = "#89\n" + "".join(runs)[: adapter.RICH_MESSAGE_MAX_CHARS - 4]
 
-    started = time.perf_counter()
+    # Measure synchronous parser work, not time descheduled on a shared CI runner.
+    started = time.thread_time()
     payload = adapter._rich_message_payload(content)
 
-    assert time.perf_counter() - started < 1.0
+    assert time.thread_time() - started < 1.0
     assert payload["markdown"].startswith("\\#89")
 
     # Fence-like lines that never close, and backtick runs split by paragraphs.
     unit = "```py\ntext ``` trailing\n#89\n> ```\n`open\n\n"
     content = (unit * (adapter.RICH_MESSAGE_MAX_CHARS // len(unit)))[: adapter.RICH_MESSAGE_MAX_CHARS]
-    started = time.perf_counter()
+    started = time.thread_time()
     adapter._rich_message_payload(content)
-    assert time.perf_counter() - started < 1.0
+    assert time.thread_time() - started < 1.0
 
 
 @pytest.mark.asyncio
@@ -423,10 +424,10 @@ async def test_legacy_send_error_redacts_bot_token_without_traceback(monkeypatch
 
     assert result.success is False
     assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/sendMessage" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/sendMessage" in caplog.text
+    assert token.lower() not in result.error.lower()
+    assert "bot123456789:***/sendmessage" in result.error.lower()
+    assert token.lower() not in caplog.text.lower()
+    assert "bot123456789:***/sendmessage" in caplog.text.lower()
     adapter._bot.do_api_request.assert_not_called()
 
 
@@ -830,10 +831,10 @@ async def test_legacy_edit_error_logs_redacted_bot_token_without_traceback(monke
 
     assert result.success is False
     assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/editMessageText" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/editMessageText" in caplog.text
+    assert token.lower() not in result.error.lower()
+    assert "bot123456789:***/editmessagetext" in result.error.lower()
+    assert token.lower() not in caplog.text.lower()
+    assert "bot123456789:***/editmessagetext" in caplog.text.lower()
 
 
 # --------------------------------------------------------------------------

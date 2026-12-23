@@ -28,11 +28,11 @@ concurrency:
 jobs:
   catalog-tests:
     name: Catalog tests
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
           persist-credentials: false
@@ -49,6 +49,9 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+          # test_plugin_identity_property.py takes 283 s to over 300 s on our 4-vCPU
+          # standard runner (152 s upstream), so the default 300 s file limit kills it.
+          HERMES_TEST_FILE_TIMEOUT: "600"
         run: |
           set -euo pipefail
           mapfile -t FILES < <(python3 scripts/ci/catalog_test_files.py)

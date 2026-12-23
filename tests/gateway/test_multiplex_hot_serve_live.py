@@ -46,18 +46,40 @@ def control(home, verb, params=None, timeout=10):
     return reply['result']
 
 
-def rescan(home, expect_parked):
-    """``rescan-profiles`` once; the sorted names it parked.
-
-    The verb answers ``pending`` (no ``parked``) when the reconcile outlasts its 5 s bound, which a
-    loaded runner hits. That pass keeps running, so read its verdict from ``identify`` instead of
-    queueing another pass behind the reconcile lock."""
+def rescan_parked(home, expected):
+    # A pending reply leaves reconciliation running. Observe its actual descriptor;
+    # sending another rescan would queue a second reconciliation behind the first.
     result = control(home, 'rescan-profiles')
     if not result.get('pending'):
-        return sorted(result['parked'])
-    wait_until(lambda: set(expect_parked) <= set(control(home, 'identify').get('parked_profiles', {})),
-               timeout=60, what=f'the pending rescan to park {expect_parked}')
-    return sorted(expect_parked)
+        return set(result['parked'])
+
+    def parked_descriptor():
+        descriptor = control(home, 'identify')
+        return descriptor if set(descriptor.get('parked_profiles', {})) == expected else None
+
+    descriptor = wait_until(
+        parked_descriptor,
+        timeout=60, interval=.1, what=f'pending rescan to park {sorted(expected)}',
+    )
+    return set(descriptor['parked_profiles'])
+
+
+def test_pending_rescan_observes_the_original_request(tmp_path, monkeypatch):
+    replies = iter([
+        ('rescan-profiles', {'pending': True}),
+        ('identify', {'parked_profiles': {'boot': {}}}),
+        ('identify', {'parked_profiles': {'boot': {}, 'invalid-hot': {}}}),
+    ])
+
+    def reply(home, verb):
+        assert home == tmp_path
+        expected_verb, payload = next(replies)
+        assert verb == expected_verb
+        return payload
+
+    monkeypatch.setattr(sys.modules[__name__], 'control', reply)
+    assert rescan_parked(tmp_path, {'boot', 'invalid-hot'}) == {'boot', 'invalid-hot'}
+    assert next(replies, None) is None
 
 
 @pytest.fixture
@@ -93,7 +115,7 @@ def mux(tmp_path, peer):
     boot = root / 'profiles' / 'boot'
     boot.mkdir(parents=True, mode=0o700)
     (boot / 'config.yaml').write_text(json.dumps(config))
-    env = hermes_child_env(('PATH', 'LANG', 'TZ'))
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'HERMES_TEST_ISOLATION'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(root), PYTHONPATH=str(ROOT),
                PYTHONUNBUFFERED='1', OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
     return {'root': root, 'boot': boot, 'env': env, 'config': config, 'log': tmp_path / 'gateway.log'}
@@ -305,9 +327,9 @@ def test_invalid_hot_profile_config_is_parked_and_unserved(mux):
         added = root / 'profiles' / 'invalid-hot'
         added.mkdir(parents=True, mode=0o700)
         (added / 'config.yaml').write_text(json.dumps(invalid), encoding='utf-8')
-        parked = rescan(root, ['invalid-hot'])
+        parked = rescan_parked(root, {'invalid-hot'})
         desc = control(root, 'identify')
-        assert parked == ['invalid-hot'], (parked, tail(mux))
+        assert parked == {'invalid-hot'}, (parked, tail(mux))
         assert added.resolve() not in served_homes(desc), desc
         assert 'invalid-hot' in desc.get('parked_profiles', {}), desc
         wait_recorded(root, lambda r: 'invalid-hot' not in r, 'invalid-hot never recorded')
@@ -316,11 +338,11 @@ def test_invalid_hot_profile_config_is_parked_and_unserved(mux):
         # into an invalid configuration.
         assert mux['boot'].resolve() in served_homes(desc)
         (mux['boot'] / 'config.yaml').write_text(json.dumps(invalid), encoding='utf-8')
-        parked = rescan(root, ['boot', 'invalid-hot'])
+        parked = rescan_parked(root, {'boot', 'invalid-hot'})
         desc = control(root, 'identify')
         # An explicit control-socket rescan retries parked profiles by design, so the still-invalid
         # 'invalid-hot' is re-parked alongside 'boot' (never served in between).
-        assert parked == ['boot', 'invalid-hot'], (parked, tail(mux))
+        assert parked == {'boot', 'invalid-hot'}, (parked, tail(mux))
         assert added.resolve() not in served_homes(desc), desc
         assert mux['boot'].resolve() not in served_homes(desc), desc
         assert 'boot' in desc.get('parked_profiles', {}), desc

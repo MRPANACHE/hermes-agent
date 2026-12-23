@@ -176,7 +176,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
+        async with connect_gateway(wait_for_drain=True) as client:
             async def call(op, data):
                 return await client.rpc('cron.' + op, **data)
             if pregate is not None and not attempted and booked is None:

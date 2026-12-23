@@ -15,7 +15,7 @@ import shlex
 import sys
 import threading
 import time
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -167,8 +167,44 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             + self._active_cron_job_count()
             + self._active_api_run_count()
             + self._active_deferred_agent_worker_count()
+            + self._active_kanban_work_count()
             + _active_async_delegation_count()
         )
+
+    def _active_kanban_work_count(self) -> int:
+        return self._active_kanban_dispatch_count() + self._active_kanban_worker_count()
+
+    def _active_kanban_dispatch_count(self) -> int:
+        return max(0, int(getattr(self, "_kanban_dispatch_active_count", 0)))
+
+    def _active_kanban_worker_count(self) -> int:
+        """Count workers owned by this gateway's served profiles, not sibling gateways.
+
+        Unknown owners and unreadable boards remain busy during maintenance.
+        """
+        import sqlite3
+        from hermes_cli import kanban_db as kb
+
+        try:
+            profiles = sorted({getattr(self, "_primary_profile_name", None) or "default",
+                               *(getattr(self, "_served_profile_homes", None) or {})})
+            placeholders = ",".join("?" for _ in profiles)
+            boards = kb.list_boards(include_archived=False)
+            paths = {kb.kanban_db_path(board=board["slug"]).resolve() for board in boards}
+            count = 0
+            for path in paths:
+                if not path.exists():
+                    continue
+                with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+                    count += conn.execute(
+                        "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND "
+                        f"(assignee IN ({placeholders}) OR assignee IS NULL OR assignee = '')",
+                        profiles,
+                    ).fetchone()[0]
+            return count
+        except Exception:
+            logger.warning("Cannot read Kanban work count; keeping gateway busy", exc_info=True)
+            return 1
 
     @staticmethod
     def _running_cron_job_count() -> int:
@@ -746,7 +782,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     # Drain / interrupt
     def _drain_work_counts(self) -> tuple:
-        """``(agents, cron, api, deferred, delegations)`` the drain waits on; a managed-worker turn is a chat turn."""
+        """``(agents, cron, api, deferred, background)``; managed-worker turns count as agents.
+
+        The final slot combines local Kanban workers with async delegations so the
+        tuple contract remains stable for status consumers while both are drained.
+        """
         cron = self._active_cron_job_count()
         with suppress(Exception):  # restart: per profile; a scoped worker of any age outlives it
             from cron.scheduler import get_running_job_details
@@ -755,7 +795,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         return (
             self._running_agent_count() + managed_turn_count(self), cron,
             self._active_api_run_count(), self._active_deferred_agent_worker_count(),
-            _active_async_delegation_count(),
+            self._active_kanban_work_count() + _active_async_delegation_count(),
         )
 
     async def _drain_active_agents(
@@ -787,10 +827,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
         def _still_draining() -> bool:
             now = loop.time()
-            agents, cron, api, deferred, delegations = self._drain_work_counts()
+            agents, cron, api, deferred, _background = self._drain_work_counts()
+            kanban = self._active_kanban_work_count()
+            delegations = _active_async_delegation_count()
             # A killed background delegation is a permanent loss of its result (recovered next boot only as
             # ``outcome unknown``), so it rides the cron floor like cron/api, not the interactive deadline.
-            return bool(((agents or deferred) and now < deadline)
+            return bool(((agents or deferred or kanban) and now < deadline)
                         or ((cron or api or delegations) and now < cron_deadline))
 
         # Both budgets at 0 = an expired deadline (loop unentered), so timed_out still comes from real state.
