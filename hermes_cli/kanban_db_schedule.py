@@ -118,8 +118,12 @@ def backfill_scheduled_deadlines(conn: sqlite3.Connection) -> None:
     ).fetchall()
     for task_id, payload in rows:
         try:
-            reason = (json.loads(payload or "{}") or {}).get("reason")
-        except (ValueError, AttributeError):
+            data = json.loads(payload or "{}") or {}
+            # Parks without a deadline (every fork park records wait_only) wake through wake_at only.
+            if "wait_only" in data or "wake_at" in data:
+                continue
+            reason = data.get("reason")
+        except (ValueError, AttributeError, TypeError):
             continue
         _raw, deadline = parse_scheduled_marker(reason if isinstance(reason, str) else None)
         if deadline is not None:
@@ -135,13 +139,32 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
         "SELECT id, scheduled_until FROM tasks WHERE status = 'scheduled' "
         "AND scheduled_until <= ?", (now,),
     ).fetchall()
+    woken = 0
     for row in rows:
         task_id = row["id"]
+        parked = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+            "ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        # One unreadable receipt must not break every tick of the shared board.
+        try:
+            parked = json.loads(parked["payload"] or "{}") if parked else {}
+        except (TypeError, ValueError):
+            parked = {}
+        if not isinstance(parked, dict):
+            parked = {}
+        # Never start a second worker beside the one that parked the card.
+        pid = parked.get("worker_pid")
+        if type(pid) is int and _kb._pid_alive(pid):
+            continue
+        woken += 1
         _kb._reclaim_dangling_run(
             conn, task_id, statuses=("scheduled",), now=now,
             note="invariant recovery on scheduled wake",
         )
         landing = _kb._landing_status_after_parents(conn, task_id)
+        if landing == "ready" and parked.get("resume_status") == "review":
+            landing = "review"
         conn.execute(
             "UPDATE tasks SET status = ?, scheduled_until = NULL, current_run_id = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL WHERE id = ?", (landing, task_id),
@@ -149,13 +172,16 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
         _kb._append_event(conn, task_id, "unblocked", {
             "reason": "scheduled deadline elapsed", "status": landing,
             "deadline": row["scheduled_until"],
+            # A parent-gated review park must still land in review once its parents finish.
+            **({"resume_status": "review"} if parked.get("resume_status") == "review" else {}),
         })
-    return len(rows)
+    return woken
 
 
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: Optional[str] = None,
+    wake_at: Optional[str] = None, wait_only: bool = False, arm_marker: bool = True,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
 
@@ -164,11 +190,38 @@ def schedule_task(
     tick (``recompute_ready``) wakes the park once it passes. Without one,
     ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
     ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
-    write, so the caller learns its park would have had no timer."""
-    from hermes_cli import kanban_db as _kb
+    write, so the caller learns its park would have had no timer.
 
-    deadline = resolve_deadline(reason, until)
+    An explicit timezone-aware ``wake_at`` is recorded on the native event and
+    resumed by ``wake_scheduled_tasks`` (parent gating, live-worker guard).
+    Such a park, a ``wait_only`` park, and a park with ``arm_marker=False`` (the
+    worker tool, whose only timer is ``wake_at``) never arm ``scheduled_until``.
+    """
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_db_continuation import parse_schedule_time
+
+    wake_timestamp = parse_schedule_time(wake_at) if wake_at is not None else None
+    deadline = (None if wake_at is not None or wait_only or (until is None and not arm_marker)
+                else resolve_deadline(reason, until))
     with _kb.write_txn(conn):
+        current = conn.execute(
+            "SELECT status, worker_pid, current_run_id FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if current is None:
+            return False
+        resume_status = (
+            "review" if current["status"] == "review"
+            else _kb._retry_status_for_run(conn, task_id) if current["status"] == "running"
+            else _kb._resume_status_from_events(conn, task_id)
+        )
+        previous, previous_payload = None, {}
+        if current["status"] == "scheduled":
+            previous = conn.execute(
+                "SELECT run_id, payload FROM task_events "
+                "WHERE task_id = ? AND kind = 'scheduled' ORDER BY id DESC LIMIT 1", (task_id,),
+            ).fetchone()
+            if previous and previous["payload"]:
+                previous_payload = json.loads(previous["payload"])
         params: list[Any] = [deadline, task_id]
         sql = """
             UPDATE tasks
@@ -178,16 +231,32 @@ def schedule_task(
                    worker_pid   = NULL,
                    scheduled_until = ?
              WHERE id = ?
-               AND status IN ('todo', 'ready', 'running', 'blocked')
+               AND status IN ('todo', 'ready', 'running', 'blocked', 'review', 'scheduled')
         """
         if expected_run_id is not None:
             sql += " AND current_run_id = ?"
             params.append(int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
             return False
-        run_id = _kb._end_or_synthesize_run(
-            conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
-        )
-        extra = {"scheduled_until": deadline} if deadline is not None else {}
-        _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
+        run_id = _kb._end_run(conn, task_id, outcome="scheduled", status="scheduled", summary=reason)
+        if run_id is None and previous is not None:
+            run_id = previous["run_id"]
+        if run_id is None and reason:
+            run_id = _kb._synthesize_ended_run(conn, task_id, outcome="scheduled", summary=reason)
+        payload: dict[str, Any] = {"reason": reason}
+        if deadline is not None:
+            payload["scheduled_until"] = deadline
+        else:
+            payload["wait_only"] = wait_only
+        if wake_timestamp is not None:
+            payload["wake_at"] = wake_timestamp
+        if resume_status == "review":
+            payload["resume_status"] = resume_status
+        # The worker may schedule its card before its process exits. Keep the
+        # old PID on the receipt so a due tick cannot spawn beside that worker.
+        if current["worker_pid"] is not None:
+            payload["worker_pid"] = current["worker_pid"]
+        elif isinstance(previous_payload, dict) and previous_payload.get("worker_pid") is not None:
+            payload["worker_pid"] = previous_payload["worker_pid"]
+        _kb._append_event(conn, task_id, "scheduled", payload, run_id=run_id)
         return True

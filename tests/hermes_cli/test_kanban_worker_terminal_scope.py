@@ -47,7 +47,8 @@ def test_worker_profile_scope_installs_the_assigned_profiles_terminal_policy(pro
 
 def _spawn_env_for_profile_b(monkeypatch, tmp_path):
     """Run ``_default_spawn`` far enough to capture the worker env, never spawning anything."""
-    from hermes_cli.kanban_db import Task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
     from gateway import systemd_scope
 
     captured: list[dict] = []
@@ -58,13 +59,26 @@ def _spawn_env_for_profile_b(monkeypatch, tmp_path):
 
     monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", _capture)
 
-    task = Task(
-        id="t1", title="t", body=None, assignee="b", status="claimed", priority=0,
-        created_by=None, created_at=0, started_at=None, completed_at=None,
-        workspace_kind="dir", workspace_path=None, claim_lock=None, claim_expires=None,
-        tenant=None)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(
+            conn,
+            title="profile-scope env projection",
+            assignee="b",
+            workspace_kind="dir",
+            workspace_path=str(workspace),
+        )
+        task = kb.claim_task(conn, task_id, claimer="terminal-scope-test")
+    assert task is not None and task.current_run_id is not None
+
+    # This file checks env projection only. Restart-safe admission is exercised by
+    # test_kanban_gateway_restart_handoff.py; keep that topology seam out of these
+    # four cases while still passing a native claimed task/run to _default_spawn.
+    monkeypatch.setattr(kanban_db_dispatch, "_restart_safe_worker_argv", lambda _task, command: command)
     with pytest.raises(_StopSpawn):
-        kanban_db_dispatch._default_spawn(task, str(tmp_path / "ws"))
+        kanban_db_dispatch._default_spawn(task, str(workspace))
     assert captured, "_default_spawn never built a worker env"
     return captured[0]
 
@@ -86,7 +100,8 @@ def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_HOME", str(launch))
     monkeypatch.setenv("OPENAI_API_KEY", "dispatcher-launch-key")
 
-    from hermes_cli.kanban_db import Task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
     from gateway import systemd_scope
 
     captured: list[dict] = []
@@ -96,13 +111,24 @@ def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch)
         raise _StopSpawn
 
     monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", _capture)
-    task = Task(
-        id="t1", title="t", body=None, assignee="default", status="claimed", priority=0,
-        created_by=None, created_at=0, started_at=None, completed_at=None,
-        workspace_kind="dir", workspace_path=None, claim_lock=None, claim_expires=None,
-        tenant=None)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(
+            conn,
+            title="launch profile env projection",
+            assignee="default",
+            workspace_kind="dir",
+            workspace_path=str(workspace),
+        )
+        task = kb.claim_task(conn, task_id, claimer="terminal-scope-test")
+    assert task is not None and task.current_run_id is not None
+    # Restart-safe admission has dedicated coverage; this control checks only
+    # that the launch profile keeps its own credential during env projection.
+    monkeypatch.setattr(kanban_db_dispatch, "_restart_safe_worker_argv", lambda _task, command: command)
     with pytest.raises(_StopSpawn):
-        kanban_db_dispatch._default_spawn(task, str(tmp_path / "ws"))
+        kanban_db_dispatch._default_spawn(task, str(workspace))
 
     assert captured and captured[0].get("OPENAI_API_KEY") == "dispatcher-launch-key"
 

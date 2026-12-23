@@ -1,13 +1,12 @@
 name: openalex
 repo: https://github.com/Adolanium/hermes-plugin-openalex
-sha: 49de5ef8c43bddd1937adc507a096956eb668f03
+sha: d38a1ee2fb04df0f7ad136bd30bff5f2136fe0cd
 description: Scholarly search, citation traversal, grouped counts, and fulltext access through OpenAlex with session spending limits.
 maintainer: Adolanium
 tier: community
 category: tools
 docs_url: https://github.com/Adolanium/hermes-plugin-openalex#readme
-image: https://raw.githubusercontent.com/Adolanium/hermes-plugin-openalex/49de5ef8c43bddd1937adc507a096956eb668f03/assets/catalog-banner.png
-version: "0.1.3"
+image: https://raw.githubusercontent.com/Adolanium/hermes-plugin-openalex/d38a1ee2fb04df0f7ad136bd30bff5f2136fe0cd/assets/catalog-banner.png
 capabilities:
   provides_tools:
     - openalex_resolve

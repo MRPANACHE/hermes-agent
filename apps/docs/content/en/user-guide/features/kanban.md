@@ -10,6 +10,39 @@ description: "Durable SQLite-backed task board for coordinating multiple Hermes 
 
 Hermes Kanban is a durable task board, shared across all your Hermes agents, that lets multiple named agents collaborate on work without fragile in-process subagent swarms. Every task is a row in `~/.hermes/kanban.db`; every handoff is a row anyone can read and write; every worker is a full OS process with its own identity.
 
+### Mixed-release worker transports
+
+The dispatcher reads `kanban.worker_transport` from the assigned profile, not
+from its own launch profile. The default `gateway` submits the claim to that
+profile's `kanban.run` owner. For a profile on an older release or without a
+gateway, set `hermes --profile NAME config set kanban.worker_transport cli`.
+This selects the existing one-shot worker before any admission, retaining
+board/run/claim identity, workspace, task skills, model/provider, reasoning and
+CLI toolsets. There is no fallback after a failed or ambiguous gateway RPC.
+
+For installations selecting releases per profile, point the dispatcher's existing
+`HERMES_BIN` at the trusted per-profile Hermes launcher. The CLI route invokes it
+with `-p NAME` and does not inject the dispatcher's source tree. Otherwise the
+existing same-install executable resolver applies. Choose a CLI-capable release
+for `cli`; new gateway-only releases must use `gateway`. Invalid transport values
+refuse before worker start. Direct `worker.command` profiles are unchanged.
+Daily admission and restart-safe process supervision apply to both routes.
+
+### Daily run-hour budgets [#exact-date-run-hour-budgets]
+
+With `kanban.hard_run_limits: true`, the dispatcher limits new claims against
+the shared-board usage for the Europe/Amsterdam calendar day. Set
+`kanban.daily_run_hours` in the dispatcher's profile for an operator-approved
+permanent cap, as a positive whole number of hours. Without a valid setting the
+native cap remains 20 hours. `kanban.daily_run_hours_overrides` takes precedence
+on the matching local date only: map quoted `YYYY-MM-DD` dates to positive whole
+hours. Invalid entries are ignored. Any configured `kanban.daily_run_share_per_assignee`
+percentage applies to the effective cap for that day.
+
+Per-card run counts do not stop owner repairs. Daily exhaustion defers new
+claims without blocking cards or cancelling active runs. These settings do not
+grant execution authority.
+
 ### Completion checkpoints before the iteration cap
 
 Dispatcher-owned workers get one checkpoint notice near 90% of their finite iteration
@@ -485,7 +518,7 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 | `kanban_complete` | Finish with `summary` + `metadata` structured handoff. | at least one of `summary` / `result` |
 | `kanban_request_review` | Start same-card review with a durable `summary`, optional `metadata`, and optional reviewer agent. The task moves to `review`; this is not a block. | `summary` |
 | `kanban_request_changes` | Reviewer verdict from an active review run. Closes that run, reapplies parent gating, and routes the task to its original implementer without block-loop accounting. | `reason` |
-| `kanban_block` | Stop work and route by why: `kind=dependency` (waits in `todo`, auto-resumes when an incomplete parent finishes; with no open parent it is recorded as `needs_input` instead, since the wait could never be satisfied), `needs_input`/`capability`/`transient` (surface to a human). Repeated same-kind re-blocks auto-escalate to `triage`. | `reason` |
+| `kanban_block` | Stop work and route by why: `kind=dependency` (waits in `todo`, auto-resumes when an incomplete parent finishes; with no open parent it is recorded as `needs_input` instead, since the wait could never be satisfied), `needs_input`/`capability` (wait for a human), or `transient` (retry after at least 60 seconds and previous worker exit, through the normal parent/failure/day-budget gates). Repeated same-kind re-blocks auto-escalate to `triage`. | `reason` |
 | `kanban_heartbeat` | Signal liveness during long operations. Pure side-effect. | — |
 | `kanban_comment` | Append a durable note to the task thread. | `task_id`, `body` |
 | `kanban_attach` | Attach a file to a task by passing its bytes inline (base64); stored under the task's attachments dir (25 MB cap). | file bytes + name |
@@ -685,6 +718,37 @@ hermes kanban create "audit auth flow" \
 **From the dashboard**, type the skills comma-separated into the **skills** field of the create-task dialog.
 
 The dispatcher emits one `--skills <name>` flag per skill listed, so the worker spawns with all of them loaded on top of the auto-injected kanban guidance. The skill names must match skills that are actually installed on the assignee's agent (run `hermes skills list` to see what's available); there's no runtime install.
+
+#### Correcting skills on an existing idle card
+
+An orchestrator can replace an incorrect launcher binding on the same card:
+
+```bash
+hermes kanban set-skills t_abcd --clear --reason "Remove an unavailable extra skill"
+hermes kanban set-skills t_abcd --skill translation --skill github-code-review \
+    --reason "Replace specialist context for the next launch"
+```
+
+Provide either repeatable `--skill` names or `--clear`, and a non-empty reason.
+The same normalization and toolset-name validation as task creation apply; this
+does not install skills or verify availability in another profile. Check the
+assignee's installed skills before adding names.
+
+The kernel rejects calls from workers (including workers targeting another card)
+and delegated descendants of the board. Only `todo`, `ready`, `blocked`, or
+`triage` cards with no remaining claim, PID, start fingerprint, current run, or
+open run are editable. Validation and the write share one immediate transaction
+with dispatcher claims; no force/reclaim option exists. The `skills_updated`
+event records exact before/after values, actor and reason in that transaction.
+An identical replacement is a no-op without a duplicate event.
+
+This changes only skills, not the owner, task body, dependencies, status, failure
+counters, worktree, run history or claim fences. A blocked card stays blocked.
+After readback, an authorized orchestrator may use the separate ordinary unblock
+route; only a new claimed/spawned run and fresh heartbeat prove resumption.
+Workers must hand this correction to their orchestrator rather than unset their
+worker environment. Restoring prior skills uses the same audited command while
+idle; it never rewinds a database or deletes history.
 
 ### Per-task model override
 

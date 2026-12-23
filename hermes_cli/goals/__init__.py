@@ -5,6 +5,7 @@
 - ``kanban_loop``: the kanban worker goal loop (a goal-mode worker driven turn by turn until it
   finishes its card), judged by ``manager``'s judge.
 """
+from hermes_cli.goals.judge_errors import judge_transport_block_kind
 from hermes_cli.goals.kanban_loop import (
     KANBAN_GOAL_CONTINUATION_TEMPLATE,
     KANBAN_GOAL_FINALIZE_TEMPLATE,
@@ -65,6 +66,7 @@ __all__ = [
     "gather_background_processes",
     "goal_kick_prompt",
     "judge_goal",
+    "judge_transport_block_kind",
     "last_user_message_content",
     "last_user_message_from_db",
     "load_goal",

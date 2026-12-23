@@ -330,7 +330,7 @@ def _echo_app(middleware) -> TestClient:
 def test_token_middleware_delivers_the_principal_under_the_registry_key(stale, monkeypatch):
     from hermes_cli.dashboard_auth import token_auth
 
-    monkeypatch.setattr(token_auth, "_token_routes", {"/api/echo"})
+    monkeypatch.setattr(token_auth, "_token_routes", {"/api/echo": token_auth._TokenRouteRule()})
     response = _echo_app(token_auth.token_auth_middleware).get(
         "/api/echo", headers={"Authorization": "Bearer service-token"})
 
