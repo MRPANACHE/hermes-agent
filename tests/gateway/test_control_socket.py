@@ -68,6 +68,14 @@ async def _reconnect_request(home, child_pid, **overrides):
     return result
 
 
+async def _fleet_readback_request(home, child_pid, **overrides):
+    params = {"expected_pid": os.getpid(), "expected_child_pid": child_pid}
+    result = await asyncio.to_thread(query_gateway_control, home, "fleet-readback",
+                                     params=params | overrides, timeout=5)
+    assert result is not None
+    return result
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count,shared,reason", [
     (1, False, "work_active"), (None, False, "work_unknown"),
@@ -83,6 +91,102 @@ async def test_targeted_mcp_reconnect_refuses_active_or_unknown_work(home, monke
         assert await _reconnect_request(home, 100) == {"reconnected": False, "reason": reason}
         assert await _reconnect_request(home, 100, expected_pid=os.getpid() + 1) == {
             "reconnected": False, "reason": "gateway_changed"}
+    reconnect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count,shared,reason", [
+    (1, False, "work_active"), (None, False, "work_unknown"),
+    (0, True, "unsupported_gateway_scope"),
+])
+async def test_fleet_readback_refuses_active_or_unknown_work(home, monkeypatch, count, shared, reason):
+    import gateway.control_socket as control
+
+    calls = []
+    monkeypatch.setattr(control, "_read_fleet_claims_and_leases", lambda child_pid: calls.append(child_pid))
+    async with _reconnect_socket(home, monkeypatch, _active_work_count=lambda: count,
+                                 config=SimpleNamespace(multiplex_profiles=shared)):
+        assert await _fleet_readback_request(home, 100) == {"readback": False, "reason": reason}
+        assert await _fleet_readback_request(home, 100, expected_pid=os.getpid() + 1) == {
+            "readback": False, "reason": "gateway_changed"}
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_fleet_readback_calls_only_fixed_tools_on_current_stdio_session(home, monkeypatch):
+    from tools import mcp_tool as mcp, mcp_tool_transport
+
+    class Process:
+        pid = 27182
+        returncode = None
+        stdin = SimpleNamespace(is_closing=lambda: False)
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        async def call_tool(self, name, arguments, **kwargs):
+            self.calls.append((name, arguments))
+            result = {"ok": True, "data": {"action": arguments["action"], "run_id": f"run-{arguments['action']}"}}
+            return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(result))],
+                                   structuredContent=result, isError=False)
+
+    class Server:
+        def __init__(self):
+            self.session = Session()
+            self._ready = asyncio.Event()
+            self._ready.set()
+            self._reconnect_event = asyncio.Event()
+            self._rpc_lock = asyncio.Lock()
+            self._refresh_lock = asyncio.Lock()
+            self._inflight_tasks = set()
+
+    process, server = Process(), Server()
+    monkeypatch.setattr(mcp, "_servers", {"fleet": server})
+    monkeypatch.setattr(mcp, "_server_tool_scopes", {})
+    monkeypatch.setattr(mcp, "_mcp_loop", asyncio.get_running_loop())
+    monkeypatch.setattr(mcp_tool_transport, "cooperative_stdio_processes", {server: process})
+
+    async with _reconnect_socket(home, monkeypatch):
+        result = await _fleet_readback_request(home, process.pid)
+
+    assert result["readback"] is True
+    assert result["gateway_pid"] == os.getpid()
+    assert result["fleet_child_pid"] == process.pid
+    assert server.session.calls == [
+        ("cc_agent_coordination", {"action": "list_claims", "owner": "otto", "repo": "hermes-agent",
+                                    "include_sessions": False, "include_stale": False}),
+        ("cc_code_leases", {"action": "list_leases", "owner": "otto", "repo": "hermes-agent",
+                             "include_released": False}),
+    ]
+    assert "run-list_claims" in json.dumps(result["calls"]["list_claims"])
+    assert "run-list_leases" in json.dumps(result["calls"]["list_leases"])
+
+
+@pytest.mark.asyncio
+async def test_fleet_readback_does_not_overlap_reconnect(home, monkeypatch):
+    import threading
+    import gateway.control_socket as control
+    from tools import mcp_tool_loop
+
+    started, release = threading.Event(), threading.Event()
+
+    def blocked_readback(child_pid):
+        started.set()
+        assert release.wait(timeout=5)
+        return {"readback": True, "gateway_pid": os.getpid(), "fleet_child_pid": child_pid, "calls": {}}
+
+    reconnect = AsyncMock(return_value={"reconnected": True})
+    monkeypatch.setattr(control, "_read_fleet_claims_and_leases", blocked_readback)
+    monkeypatch.setattr(mcp_tool_loop, "reconnect_cooperative_stdio", reconnect)
+    async with _reconnect_socket(home, monkeypatch):
+        readback = asyncio.create_task(_fleet_readback_request(home, 27182))
+        assert await asyncio.to_thread(started.wait, 1)
+        assert await _reconnect_request(home, 27182) == {
+            "reconnected": False, "reason": "maintenance_busy"}
+        reconnect.assert_not_awaited()
+        release.set()
+        assert (await readback)["readback"] is True
     reconnect.assert_not_awaited()
 
 
@@ -158,7 +262,7 @@ async def test_cooperative_reconnect_and_work_start_exclude_each_other(home, mon
             monkeypatch.setattr(GatewayInboundMixin, "_handle_admitted_message", admit)
             assert await inbound._handle_message(MessageEvent(text="work racing the reconnect"))
             admit.assert_not_awaited()
-            assert await _reconnect_request(home, old.pid) == {"reconnected": False, "reason": "work_active"}
+            assert await _reconnect_request(home, old.pid) == {"reconnected": False, "reason": "maintenance_busy"}
             if delay == "eof":
                 assert await producer == {"reconnected": None, "reason": "graceful_exit_unconfirmed",
                                           "old_child_pid": old.pid}
