@@ -124,11 +124,16 @@ class TestGitTrampolineSelfHeal:
 
         candidates = _portable_git_candidates()
         # 2.56+ ships git-core under ucrt64/ (x64) or clangarm64/ (arm64); older trees use mingw64/.
-        assert candidates == [
+        legacy_candidates = [
             tree / "git" / prefix / "libexec" / "git-core" / "git.exe"
             for tree in (root, profile_home)
             for prefix in ("ucrt64", "clangarm64", "mingw64")
         ]
+        # Keep the historical shared-root-first ordering and every supported
+        # candidate, while allowing PM-managed/native probe locations appended
+        # by the updater as new Windows layouts are discovered.
+        assert candidates[:len(legacy_candidates)] == legacy_candidates
+        assert set(legacy_candidates).issubset(candidates)
 
     def test_portable_git_candidates_include_the_pm_store_tree(self, tmp_path, monkeypatch):
         # install.ps1 and pm stage PortableGit at <store>/git-<version>-<target>/, not <root>/git.

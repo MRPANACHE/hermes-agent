@@ -348,7 +348,6 @@ def _record_media_failure(error, media_path, warnings, last_msg):
     maybe = request_may_have_delivered(error)
     warnings.append(_sanitize_error_text(
         f"Failed to send media {media_path}: {error}" + (" (Telegram may still deliver it; do not resend)" if maybe else "")))
-    logger.error(warnings[-1])
     if maybe:  # delivery unknown, never a hard failure a caller would answer with a resend
         return last_msg or SimpleNamespace(message_id=None)
     return last_msg
@@ -437,7 +436,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
             media_files = [(path, False) for path in detail.get("refused", ())]
             last_msg = last_msg or (SimpleNamespace(message_id=None) if result.success else None)
         for media_path, is_voice in media_files:
-            if not os.path.exists(media_path):
+            if not await asyncio.to_thread(os.path.exists, media_path):
                 warnings.append(f"Media file not found, skipping: {media_path}")
                 logger.warning(warnings[-1])
                 # Caption mode suppressed the text send; the file is gone, so deliver the words alone.
@@ -448,13 +447,17 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
                         _tg_caption = None  # delivered — don't re-caption a later file
                     except Exception as _cap_err:
                         logger.warning("Telegram caption-fallback send failed for missing media: %s",
-                                       _sanitize_error_text(_cap_err))
+                                       _sanitize_error_text(_cap_err), exc_info=True)
                 continue
             try:
                 last_msg = await _telegram_send_one_media(
                     bot, int_chat_id, media_path, is_voice, caption=_tg_caption, parse_mode=send_parse_mode,
                     has_html=_has_html, thread_kwargs=thread_kwargs, force_document=force_document)
             except Exception as e:
+                logger.exception(
+                    "Telegram media upload failed",
+                    exc_info=(RuntimeError, RuntimeError("Telegram media upload failed"), e.__traceback__),
+                )
                 last_msg = _record_media_failure(e, media_path, warnings, last_msg)
         if last_msg is None:
             return {"error": _NO_DELIVERABLE, **({"warnings": warnings} if warnings else {})}
@@ -466,6 +469,10 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
                 f"{install_hint('telegram')}", "retryable": True}
     except Exception as e:
         from plugins.platforms.telegram import telegram_send_errors as kinds
+        logger.exception(
+            "Telegram send failed",
+            exc_info=(RuntimeError, RuntimeError("Telegram send failed"), e.__traceback__),
+        )
         # Nothing sent (cron may replay it) only when this request never left or was refused, no
         # receipt came back (``last_msg``: a chunk or the album) and ``outcome`` saw no earlier try
         # that may have posted it.

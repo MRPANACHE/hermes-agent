@@ -1509,7 +1509,9 @@ class LocalEnvironment(BaseEnvironment):
     def _snapshot_excluded_passthrough_names(self) -> tuple[str, ...]:
         """Plus the plugins' session env names: each command gets its own session's values. Plus the
         config-declared key holders, secret-source bootstrap tokens, plugin strip keys and plugin secrets: a key the
-        snapshot captured before its declaration (or the plugin's registration) stays out."""
+        snapshot captured before its declaration (or the plugin's registration) stays out.
+        Dispatcher identity stays out of shared shell snapshots too."""
+        from agent.delegation_context import KANBAN_ENV_KEYS, DELEGATED_CHILD_ENV_MARKER
         from hermes_cli.plugins_session_env import session_env_names
         # These names match in any case, and the declared ones and the tokens with a numbered
         # suffix too (``_filter_secret_env``, ``_is_provider_env_blocklisted``), so every such
@@ -1520,7 +1522,10 @@ class LocalEnvironment(BaseEnvironment):
         live = {n for n in self._captured_env_names()
                 if n.upper() in folded or _NUMBERED_SIBLING_RE.sub("", n.upper()) in registered}
         declared = (n for n in folded | live if _SHELL_ENV_NAME_RE.fullmatch(n))
-        return tuple(sorted({*super()._snapshot_excluded_passthrough_names(), *session_env_names(), *declared}))
+        return tuple(sorted({
+            *super()._snapshot_excluded_passthrough_names(), *KANBAN_ENV_KEYS,
+            DELEGATED_CHILD_ENV_MARKER, *session_env_names(), *declared,
+        }))
 
     def _captured_env_names(self) -> set[str]:
         """Every env name this terminal's commands may get: the process and backend env, the secret

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_task_skills
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
@@ -931,6 +932,9 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "
                                  f"describing what was done (an empty completion is not evidence).")
                 return False
+            except ValueError as goal_err:
+                fail_msg[tid] = f"cannot complete {tid}: {goal_err}"
+                return False
             if not done:
                 # complete_task returns bare False for a dependency refusal too;
                 # name the open parents instead of claiming the id is unknown.
@@ -942,6 +946,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
             return done
 
         return _bulk_apply(ids, op, lambda tid: f"Completed {tid}", fail_msg.__getitem__)
+
 
 
 def _cmd_edit(args: argparse.Namespace) -> int:
@@ -1010,9 +1015,14 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     from hermes_cli.kanban_db_schedule import resolve_deadline
 
     reason = _joined_words(args.reason)
+    wake_at = getattr(args, "at", None)
     until = getattr(args, "until", None)
+    if wake_at is not None and until is not None:
+        return _err("kanban schedule: use either --at or --until")
     try:
-        # Validate before any write so a bad --until never half-applies a bulk park.
+        # Validate before any write so a bad --at/--until never half-applies a bulk park.
+        if wake_at is not None:
+            kb.parse_schedule_time(wake_at)
         resolve_deadline(reason, until)
     except ValueError as e:
         return _err(f"kanban schedule: {e}")
@@ -1021,8 +1031,9 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
         op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until))
+            conn, tid, reason=reason, wake_at=wake_at, expected_run_id=_worker_run_id_for(tid), until=until))
         return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
+
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
@@ -1350,6 +1361,7 @@ _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
     "assign": _cmd_assign, "set-model": _cmd_set_model,
+    "set-skills": kanban_task_skills.cmd_set_skills,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
