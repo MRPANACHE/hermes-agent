@@ -223,3 +223,39 @@ def test_healthy_fast_path_stays_lock_free(tmp_path, monkeypatch):
     with kbc.connect_closing(db_path):
         pass
     assert len(locks) == 1
+
+
+def _forget_initialized(monkeypatch) -> None:
+    """Make the next connect() behave like the first one of a new process."""
+    monkeypatch.setattr(kbc, "_INITIALIZED_PATHS", set())
+
+
+def test_second_process_init_leaves_schema_untouched(tmp_path, monkeypatch):
+    """A new process must not bump the schema cookie: every other process would re-initialize."""
+    db_path = _default_board_db(tmp_path, monkeypatch)
+    resolved = str(db_path.resolve())
+    with kbc.connect_closing(db_path) as conn:
+        before = conn.execute("PRAGMA schema_version").fetchone()[0]
+        with monkeypatch.context() as other_process:
+            _forget_initialized(other_process)
+            kbc.connect(db_path).close()
+            assert resolved in kbc._INITIALIZED_PATHS  # the full init path really ran
+        assert conn.execute("PRAGMA schema_version").fetchone()[0] == before
+
+
+def test_drifted_idempotency_index_is_rebuilt_unique(tmp_path, monkeypatch):
+    """The older non-unique index is still replaced, after retiring duplicate keys."""
+    db_path = _default_board_db(tmp_path, monkeypatch)
+    with kbc.connect_closing(db_path) as conn:
+        kb.create_task(conn, title="first", idempotency_key="same")
+        second = kb.create_task(conn, title="second")
+        conn.execute("DROP INDEX idx_tasks_idempotency")
+        conn.execute("CREATE INDEX idx_tasks_idempotency ON tasks(idempotency_key)")
+        conn.execute("UPDATE tasks SET idempotency_key = 'same' WHERE id = ?", (second,))
+    _forget_initialized(monkeypatch)
+    with kbc.connect_closing(db_path) as conn:
+        assert kbc._index_sql(conn, "idx_tasks_idempotency").startswith("CREATE UNIQUE INDEX")
+        active = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE idempotency_key = 'same' AND status != 'archived'"
+        ).fetchone()[0]
+        assert active == 1
