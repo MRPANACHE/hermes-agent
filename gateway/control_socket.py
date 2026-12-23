@@ -140,7 +140,8 @@ def _reconnect_refusal(runner) -> Optional[str]:
     return None
 
 
-def reconnect_mcp_verb(runner, loop: asyncio.AbstractEventLoop) -> Callable:
+def reconnect_mcp_verb(runner, loop: asyncio.AbstractEventLoop,
+                       maintenance_lock: Optional[asyncio.Lock] = None) -> Callable:
     """Reconnect one already-owned cooperative stdio client; never stop the gateway.
 
     The socket is local. Bind the operation to both observed PIDs. A timeout is
@@ -148,14 +149,18 @@ def reconnect_mcp_verb(runner, loop: asyncio.AbstractEventLoop) -> Callable:
     Multiplex and non-headless gateways do not support this operation.
     """
     from hermes_cli.backend_retirement import retirement
+    maintenance_lock = maintenance_lock or asyncio.Lock()
 
     async def run(server: str, child_pid: int, expires: float) -> dict:
-        with retirement.idle_window() as admitted:
-            reason = _reconnect_refusal(runner) if admitted else "work_active"
-            if reason:
-                return {"reconnected": False, "reason": reason}
-            from tools.mcp_tool_loop import reconnect_cooperative_stdio
-            return await reconnect_cooperative_stdio(server, child_pid, expires=expires)
+        if maintenance_lock.locked():
+            return {"reconnected": False, "reason": "maintenance_busy"}
+        async with maintenance_lock:
+            with retirement.idle_window() as admitted:
+                reason = _reconnect_refusal(runner) if admitted else "work_active"
+                if reason:
+                    return {"reconnected": False, "reason": reason}
+                from tools.mcp_tool_loop import reconnect_cooperative_stdio
+                return await reconnect_cooperative_stdio(server, child_pid, expires=expires)
 
     def handle(params: dict) -> dict:
         server = params.get("server")
@@ -171,6 +176,140 @@ def reconnect_mcp_verb(runner, loop: asyncio.AbstractEventLoop) -> Callable:
             return future.result(timeout=15)
         except concurrent.futures.TimeoutError:
             return {"reconnected": None, "reason": "readback_pending"}
+
+    return handle
+
+
+def _read_fleet_claims_and_leases(expected_child_pid: int) -> dict:
+    """Lees alleen de twee vaste Fleet-tools via de al verbonden clientsessie."""
+    from tools.mcp_tool_common import _core, mcp_field
+    from tools.mcp_tool_handlers import (
+        _call_tool_racing_stdio_death,
+        _render_call_tool_result,
+        _track_inflight_rpc,
+    )
+    from tools.mcp_tool_loop import _run_on_mcp_loop
+    from tools.mcp_tool_transport import cooperative_stdio_processes
+
+    server_name = "fleet"
+
+    async def read() -> dict:
+        with _core._lock:
+            server = _core._servers.get(server_name)
+            shared = bool(_core._server_tool_scopes.get(server_name))
+        if shared:
+            return {"readback": False, "reason": "unsupported_gateway_scope"}
+        if server is None or server.session is None:
+            return {"readback": False, "reason": "fleet_connection_unavailable"}
+
+        process = cooperative_stdio_processes.get(server)
+        if (process is None or process.returncode is not None or process.stdin is None
+                or process.stdin.is_closing()):
+            return {"readback": False, "reason": "fleet_child_unavailable"}
+        if process.pid != expected_child_pid:
+            return {"readback": False, "reason": "fleet_child_changed", "fleet_child_pid": process.pid}
+        if (not server._ready.is_set() or server._reconnect_event.is_set()
+                or server._rpc_lock.locked() or server._refresh_lock.locked()
+                or any(not task.done() for task in server._inflight_tasks)):
+            return {"readback": False, "reason": "fleet_connection_busy_or_unknown",
+                    "fleet_child_pid": process.pid}
+
+        session = server.session
+        calls: dict[str, Any] = {}
+
+        def connection_is_current() -> bool:
+            with _core._lock:
+                current = _core._servers.get(server_name)
+                still_shared = bool(_core._server_tool_scopes.get(server_name))
+            return (current is server and not still_shared and server.session is session
+                    and cooperative_stdio_processes.get(server) is process
+                    and process.pid == expected_child_pid and process.returncode is None
+                    and process.stdin is not None and not process.stdin.is_closing())
+
+        requests = (
+            ("list_claims", "cc_agent_coordination",
+             {"action": "list_claims", "owner": "otto", "repo": "hermes-agent",
+              "include_sessions": False, "include_stale": False}),
+            ("list_leases", "cc_code_leases",
+             {"action": "list_leases", "owner": "otto", "repo": "hermes-agent",
+              "include_released": False}),
+        )
+        for action, tool_name, arguments in requests:
+            if not connection_is_current():
+                return {"readback": False, "reason": "fleet_connection_changed",
+                        "gateway_pid": os.getpid(), "fleet_child_pid": process.pid, "calls": calls}
+            try:
+                async with server._rpc_lock, _track_inflight_rpc(
+                        server, server_name, f"tools/call {tool_name}", retry_safe=True):
+                    result = await _call_tool_racing_stdio_death(server, server_name, tool_name, arguments)
+            except Exception as exc:
+                return {"readback": False, "reason": "tool_call_failed", "tool": action,
+                        "error_type": type(exc).__name__, "gateway_pid": os.getpid(),
+                        "fleet_child_pid": process.pid, "calls": calls}
+            try:
+                rendered = json.loads(_render_call_tool_result(result, server_name))
+            except (TypeError, ValueError):
+                rendered = None
+            structured = mcp_field(result, "structured_content", "structuredContent")
+            payload = structured if isinstance(structured, dict) else None
+            text = rendered.get("result") if isinstance(rendered, dict) else None
+            if payload is None and isinstance(text, dict):
+                payload = text
+            elif payload is None and isinstance(text, str):
+                try:
+                    decoded = json.loads(text)
+                except (TypeError, ValueError):
+                    decoded = None
+                if isinstance(decoded, dict):
+                    payload = decoded
+            if (mcp_field(result, "is_error", "isError", False) is True
+                    or not isinstance(payload, dict) or payload.get("ok") is not True):
+                return {"readback": False, "reason": "tool_error", "tool": action,
+                        "gateway_pid": os.getpid(), "fleet_child_pid": process.pid, "calls": calls}
+            calls[action] = payload
+
+        if not connection_is_current():
+            return {"readback": False, "reason": "fleet_connection_changed", "gateway_pid": os.getpid(),
+                    "fleet_child_pid": process.pid, "calls": calls}
+        return {"readback": True, "gateway_pid": os.getpid(), "fleet_child_pid": process.pid, "calls": calls}
+
+    return _run_on_mcp_loop(read, timeout=60)
+
+
+def fleet_readback_verb(runner, loop: asyncio.AbstractEventLoop,
+                        maintenance_lock: Optional[asyncio.Lock] = None) -> Callable:
+    """Expose only ordinary claims/leases reads through this gateway's existing Fleet client."""
+    from hermes_cli.backend_retirement import retirement
+    maintenance_lock = maintenance_lock or asyncio.Lock()
+
+    async def run(expected_child_pid: int) -> dict:
+        if maintenance_lock.locked():
+            return {"readback": False, "reason": "maintenance_busy"}
+        async with maintenance_lock:
+            with retirement.idle_window() as admitted:
+                reason = _reconnect_refusal(runner) if admitted else "work_active"
+                if reason:
+                    return {"readback": False, "reason": reason}
+                try:
+                    return await asyncio.to_thread(_read_fleet_claims_and_leases, expected_child_pid)
+                except Exception as exc:
+                    logger.warning("Fleet readback failed without reconnect: %s", type(exc).__name__)
+                    return {"readback": False, "reason": "readback_failed", "error_type": type(exc).__name__}
+
+    def handle(params: dict) -> dict:
+        pid, child_pid = params.get("expected_pid"), params.get("expected_child_pid")
+        if (set(params) != {"expected_pid", "expected_child_pid"}
+                or type(pid) is not int or type(child_pid) is not int or child_pid <= 0):
+            return {"readback": False, "reason": "invalid_target"}
+        if pid != os.getpid():
+            return {"readback": False, "reason": "gateway_changed"}
+        future = asyncio.run_coroutine_threadsafe(run(child_pid), loop)
+        try:
+            return future.result(timeout=90)
+        except concurrent.futures.TimeoutError:
+            # De lopende lezing houdt het gedeelde onderhoudsslot vast; niet herhalen op basis van timeout.
+            return {"readback": None, "reason": "readback_pending", "gateway_pid": pid,
+                    "fleet_child_pid": child_pid}
 
     return handle
 
