@@ -742,6 +742,14 @@ def _cleanup_single_browser_session(task_id: str) -> None:
     _bt.logger.debug("Removed task %s from active sessions", task_id)
 
 
+def reap_browsers_for_switch() -> None:
+    """``/browser connect|disconnect``: unlike an exit, a switch also stops the daemons a still running
+    sibling process of this install started."""
+    from tools.browser_use_cli import stop_harness_daemons
+    _best_effort("Browser Use harness daemon stop", stop_harness_daemons)
+    cleanup_all_browsers()
+
+
 def cleanup_all_browsers() -> None:
     """Clean up all active browser sessions (shutdown) and reset cached lookups."""
     with _bt._cleanup_lock:
@@ -756,8 +764,8 @@ def cleanup_all_browsers() -> None:
         pass
 
     def _stop_harness():
-        from tools.browser_use_cli import stop_harness_daemons
-        stop_harness_daemons()
+        from tools.browser_use_cli import release_harness_daemons
+        release_harness_daemons()  # never another live process's daemon
     _best_effort("Browser Use harness daemon stop", _stop_harness)
 
     _install._discover_homebrew_node_dirs.cache_clear()

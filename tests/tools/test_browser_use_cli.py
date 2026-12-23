@@ -254,10 +254,10 @@ class TestVaultSupervisorAttach:
 
 class TestBackendSwapRetargetsDaemons:
     def test_browser_swap_restarts_every_daemon_on_the_new_endpoint(self, tmp_path, monkeypatch):
-        """/browser connect|disconnect swap the endpoint inside cleanup_all_browsers(). The harness daemon
+        """/browser connect|disconnect swap the endpoint inside reap_browsers_for_switch(). The harness daemon
         latches BU_CDP_* when it starts and outlives every call, so without a stop there every later
         browser_exec, named or not, kept driving the browser from before the swap."""
-        from tools.browser_tool_lifecycle import cleanup_all_browsers
+        from tools.browser_tool_lifecycle import reap_browsers_for_switch
 
         # Like browser-harness: one daemon per BU_NAME latches its first endpoint; --reload stops it.
         cli = _fake_cli(tmp_path, f'''
@@ -268,13 +268,14 @@ cat > /dev/null
 cat "$latch"
 ''')
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        monkeypatch.setattr(bu_cli, "_may_stop", lambda name, switching: True)  # the fake harness publishes no daemon to identify
         monkeypatch.setattr("tools.browser_tool_cdp._resolve_cdp_override", lambda url: url)
         drive = lambda **kw: json.loads(bu_cli.browser_exec("print(1)", task_id="t-swap", **kw))["output"].strip()
 
         monkeypatch.setenv("BROWSER_CDP_URL", "http://127.0.0.1:9400")
         assert drive() == drive(session="research") == "http://127.0.0.1:9400"
 
-        cleanup_all_browsers()
+        reap_browsers_for_switch()
         monkeypatch.setenv("BROWSER_CDP_URL", "http://127.0.0.1:9401")
         assert drive() == drive(session="research") == "http://127.0.0.1:9401"
 
