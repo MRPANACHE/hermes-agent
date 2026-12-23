@@ -5551,8 +5551,6 @@ async def _start_gateway_start_control_socket(runner):
             unserve_profile_verb, serve_profile_verb,
         )
         from gateway.run_plugin_rewire import reload_plugins_verb
-        # pause-for-update: the updater asks us to drain + exit (freeing venv handles) vs. a tree-kill
-        # (same path as SIGUSR1). Handler runs on the socket executor thread, so marshal onto the loop.
         # pause-for-update (#92091 step 2): the updater asks this gateway to drain in-flight turns and exit
         # cleanly — releasing every venv file handle — instead of being tree-killed mid-turn. Same drain
         # path as SIGUSR1/service restarts (request_restart(via_service=True)); the updater (or the service

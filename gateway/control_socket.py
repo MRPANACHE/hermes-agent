@@ -243,6 +243,7 @@ def _read_fleet_claims_and_leases(expected_child_pid: int) -> dict:
                         server, server_name, f"tools/call {tool_name}", retry_safe=True):
                     result = await _call_tool_racing_stdio_death(server, server_name, tool_name, arguments)
             except Exception as exc:
+                logger.warning("Fleet readback tool call failed: %s", action, exc_info=True)
                 return {"readback": False, "reason": "tool_call_failed", "tool": action,
                         "error_type": type(exc).__name__, "gateway_pid": os.getpid(),
                         "fleet_child_pid": process.pid, "calls": calls}
@@ -293,7 +294,7 @@ def fleet_readback_verb(runner, loop: asyncio.AbstractEventLoop,
                 try:
                     return await asyncio.to_thread(_read_fleet_claims_and_leases, expected_child_pid)
                 except Exception as exc:
-                    logger.warning("Fleet readback failed without reconnect: %s", type(exc).__name__)
+                    logger.warning("Fleet readback failed without reconnect", exc_info=True)
                     return {"readback": False, "reason": "readback_failed", "error_type": type(exc).__name__}
 
     def handle(params: dict) -> dict:
