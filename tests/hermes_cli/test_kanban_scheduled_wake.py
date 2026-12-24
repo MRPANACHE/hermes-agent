@@ -217,3 +217,18 @@ def test_real_cli_schedule_dispatch_receipt(home):
         assert kb.get_task(conn, task).status == "ready"
         assert kb.get_task(conn, task).assignee == "otto"
         assert len([e for e in kb.list_events(conn, task) if e.kind == "schedule_woke"]) == 1
+
+
+def test_schedule_task_parks_time_delay_without_dispatching(home):
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="delayed recheck", assignee="ops")
+        assert kb.schedule_task(conn, t, reason="run next week", wake_at="2026-11-13T12:00:00+01:00") is True
+        task = kb.get_task(conn, t)
+        assert task.status == "scheduled"
+        assert kb.claim_task(conn, t) is None
+
+        events = kb.list_events(conn, t)
+        assert any(e.kind == "scheduled" and e.payload == {
+            "reason": "run next week", "wake_at": kb.parse_schedule_time("2026-11-13T12:00:00+01:00"),
+            "wait_only": False,
+        } for e in events)
