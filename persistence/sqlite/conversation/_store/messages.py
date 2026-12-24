@@ -1203,10 +1203,10 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
 
 
 def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> None:
-    """Re-fold split display generations by the recomputed display key.
-
-    A removed steer row gets its identity again too (its slot is never read): one stored before the
-    steer sidecar was keyed holds the prompt's identity, which the removed-row reads compare by."""
+    """Re-fold display generations, including legacy steers keyed on their prompt."""
+    # Plain archive keys never fold; the payload-update trigger invalidates them. Skip their bodies under the writer.
+    stored_key = ("active = 0 AND compacted = 1 AND role != 'user' AND NOT _compressed_summary "
+                  "AND (role != 'assistant' OR tool_calls IS NULL) AND display_identity IS NOT NULL")
     first_id: dict[bytes, int] = {}
     uid_identity: dict[str, bytes] = {}  # message_uid -> its first copy's identity (the carrier rule)
     uid_slots: dict[tuple[str, bytes], int] = {}
@@ -1217,10 +1217,11 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> Non
     last_id = 0
     while True:
         rows = conn.execute(
-            "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name, api_content, "
+            f"SELECT id, role, CASE WHEN ({stored_key}) THEN NULL ELSE content END AS content, "
+            f"CASE WHEN ({stored_key}) THEN display_identity END AS stored_key, timestamp, tool_call_id, tool_calls, tool_name, "
+            f"CASE WHEN ({stored_key}) THEN NULL ELSE api_content END AS api_content, "
             "display_kind, display_metadata, display_order, display_identity, message_uid, absorbed_message_uids, "
-            "_compressed_summary, active, compacted "
-            "FROM messages INDEXED BY idx_messages_session_id "
+            "_compressed_summary, active, compacted FROM messages INDEXED BY idx_messages_session_id "
             f"WHERE session_id = ? AND id > ? AND (active = 1 OR compacted = 1 OR display_kind = '{STEER_DISPLAY_KIND}') "
             "ORDER BY id LIMIT 1000",
             (session_id, last_id))
@@ -1234,7 +1235,7 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> Non
                     updates.append((row["display_order"], identity, last_id))
                 continue
             identity = _fold_summary_carrier(
-                row, _display_identity(_display_dedupe_key(holder, row)), uid_identity)
+                row, row["stored_key"] or _display_identity(_display_dedupe_key(holder, row)), uid_identity)
             if not row["active"] and (row["display_order"] or 0) > last_id:
                 continue  # explicitly linked legacy display copy
             kept = row["display_order"] if row["display_identity"] == identity else None
