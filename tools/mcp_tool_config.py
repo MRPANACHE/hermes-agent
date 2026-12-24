@@ -44,7 +44,9 @@ class _ProfileLogFilter(logging.Filter):
                         tag = tag.replace("%", "%%")
                     record.msg = f"{tag} {record.msg}"
         except Exception:
-            pass  # logging must never raise into the caller; the record passes unlabelled
+            # Logging must never raise into the caller; the record passes unlabelled. This module's
+            # own logger does not carry the filter, so this cannot recurse.
+            logging.getLogger(__name__).debug("MCP log line left without profile label", exc_info=True)
         return True
 
 
