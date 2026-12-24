@@ -188,9 +188,15 @@ def test_cron_submit_does_not_wait_for_archived_tool_bodies(tmp_path, monkeypatc
         for i in range(1200):
             messages_store._insert_message_rows(holder, conn, 'long', [{'role': 'tool',
                 'content': body, 'tool_call_id': f'old-{i}', 'timestamp': float(i)}], prune_checkpoints=False)
+        duplicate = {'role': 'tool', 'content': 'carried output', 'tool_call_id': 'carry',
+                     'timestamp': 1300.0, 'message_uid': 'carried-tool'}
+        for _ in range(2):
+            messages_store._insert_message_rows(holder, conn, 'long', [duplicate.copy()], prune_checkpoints=False)
         conn.execute("UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 'long'")
         # A legacy/mutated row has no trustworthy cached key and must still be repaired.
         conn.execute("UPDATE messages SET content = 'edited' WHERE tool_call_id = 'old-0'")
+        conn.execute("UPDATE messages SET display_identity = zeroblob(32), display_order = id "
+                     "WHERE id = (SELECT MAX(id) FROM messages WHERE tool_call_id = 'carry')")
 
     holder._execute_write(seed)
     messages_store.append_message(holder, 'long', 'user', 'latest question')
@@ -230,5 +236,7 @@ def test_cron_submit_does_not_wait_for_archived_tool_bodies(tmp_path, monkeypatc
         asyncio.run(probe())
     with holder._read_ctx() as conn:
         assert conn.execute("SELECT count(*) FROM messages WHERE session_id = 'long' AND compacted = 1 "
-                            "AND display_identity IS NOT NULL").fetchone()[0] == 1201
+                            "AND display_identity IS NOT NULL").fetchone()[0] == 1203
         assert conn.execute("SELECT content FROM messages WHERE tool_call_id = 'old-1'").fetchone()[0] == body
+        assert conn.execute("SELECT count(DISTINCT display_order) FROM messages "
+                            "WHERE tool_call_id = 'carry'").fetchone()[0] == 1

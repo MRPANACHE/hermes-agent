@@ -1203,10 +1203,10 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
 
 
 def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> None:
-    """Re-fold display generations, including legacy steers keyed on their prompt."""
-    # Plain archive keys never fold; the payload-update trigger invalidates them. Skip their bodies under the writer.
-    stored_key = ("active = 0 AND compacted = 1 AND role != 'user' AND NOT _compressed_summary "
-                  "AND (role != 'assistant' OR tool_calls IS NULL) AND display_identity IS NOT NULL")
+    """Re-fold display generations; singleton archive tool results already have payload-and-clock keys."""
+    stored_key = ("active = 0 AND compacted = 1 AND role = 'tool' AND NOT _compressed_summary AND display_identity IS NOT NULL "
+                  "AND NOT EXISTS (SELECT 1 FROM messages peer WHERE peer.session_id = m.session_id AND peer.timestamp IS m.timestamp "
+                  "AND peer.id != m.id AND peer.role = 'tool')")
     first_id: dict[bytes, int] = {}
     uid_identity: dict[str, bytes] = {}  # message_uid -> its first copy's identity (the carrier rule)
     uid_slots: dict[tuple[str, bytes], int] = {}
@@ -1219,9 +1219,9 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> Non
         rows = conn.execute(
             f"SELECT id, role, CASE WHEN ({stored_key}) THEN NULL ELSE content END AS content, "
             f"CASE WHEN ({stored_key}) THEN display_identity END AS stored_key, timestamp, tool_call_id, tool_calls, tool_name, "
-            f"CASE WHEN ({stored_key}) THEN NULL ELSE api_content END AS api_content, "
+            f"CASE WHEN role = 'user' AND display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END AS api_content, "
             "display_kind, display_metadata, display_order, display_identity, message_uid, absorbed_message_uids, "
-            "_compressed_summary, active, compacted FROM messages INDEXED BY idx_messages_session_id "
+            "_compressed_summary, active, compacted FROM messages m INDEXED BY idx_messages_session_id "
             f"WHERE session_id = ? AND id > ? AND (active = 1 OR compacted = 1 OR display_kind = '{STEER_DISPLAY_KIND}') "
             "ORDER BY id LIMIT 1000",
             (session_id, last_id))
