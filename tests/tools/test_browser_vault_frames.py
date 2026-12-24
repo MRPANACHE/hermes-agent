@@ -143,7 +143,7 @@ class TestFillInCrossOriginFrame:
 
         meta = _add_login(store)
         browser = FakeBrowser(TOP, frames={"S-login": (LOGIN, PASSWORD_CONTROLS)})
-        raw, out = _run(lambda: browser_vault_tool.browser_vault_fill(meta.id), browser, store)
+        _, out = _run(lambda: browser_vault_tool.browser_vault_fill(meta.id), browser, store)
         assert out["success"] is True and out["filled_fields"] == 1
         assert out["origin"] == LOGIN and out["in_frame"] is True
         # inspection and the write both ran in the frame; the top page only answered its origin
