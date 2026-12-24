@@ -355,6 +355,11 @@ _SPECS = [
         _arg("--dry-run", action="store_true", help="Validate the promotion without mutating state"),
         _arg("--json", dest="json", action="store_true", help="Emit machine-readable JSON result"),
     ], help="Manually move one or more todo/blocked tasks to ready (recovery path)"),
+    _cmd("retire", [
+        _TASK_ID,
+        _arg("--actor", required=True, help="Actor recording the administrative disposition"),
+        _arg("--reason", required=True, help="Why the task expired without success"),
+    ], help="Retire a settled scheduled task without satisfying dependencies"),
     _cmd("archive", [
         _arg("task_ids", nargs="*", help="Task ids to archive (default mode)"),
         _arg("--rm", dest="purge_ids", nargs="+",

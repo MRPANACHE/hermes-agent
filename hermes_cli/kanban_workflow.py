@@ -69,6 +69,8 @@ class Workflow:
     def can_move(self, src: str, dst: str) -> bool:
         """True when a human may request ``src -> dst``. Archiving is always allowed;
         ``archived`` is a valid source (restore). ``src == dst`` is not a move."""
+        if src == "expired":
+            return False
         if src != ARCHIVED:
             self._require(src)
         if src == dst:
@@ -120,6 +122,7 @@ DEFAULT_WORKFLOW = Workflow(
         Column("running", "Running", "●", drag_target=False),
         Column("blocked", "Blocked", "⊘"),
         Column("review", "Review", "◎", drag_target=False),
+        Column("expired", "Expired", "⊘", drag_target=False),
         Column("done", "Done", "✓"),
     ),
     manual=_frozen_manual({

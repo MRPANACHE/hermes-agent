@@ -58,6 +58,10 @@ def _task_in(client, src: str) -> str:
             assert kb.block_task(conn, tid, reason="x")
         elif src == "scheduled":
             assert kb.schedule_task(conn, tid, reason="x")
+        elif src == "expired":
+            from hermes_cli.kanban_db_retire import retire_scheduled_task
+            assert kb.schedule_task(conn, tid, reason="x")
+            assert retire_scheduled_task(conn, tid, actor="test", reason="obsolete")
         elif src == "review":
             assert kb.request_review(conn, tid, summary="s", force=True)
         elif src == "done":
