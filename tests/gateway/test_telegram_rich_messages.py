@@ -11,6 +11,7 @@ The ``telegram`` package is mocked by ``tests/gateway/conftest.py``
 """
 
 import asyncio
+import itertools
 import logging
 import time
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+from plugins.platforms.telegram import rich_markdown
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from telegram.error import BadRequest, NetworkError, TimedOut
 
@@ -181,6 +183,16 @@ def test_rich_payload_is_linear_in_unclosed_backtick_runs():
     started = time.thread_time()
     adapter._rich_message_payload(content)
     assert time.thread_time() - started < 1.0
+
+
+def test_protected_regions_match_the_plain_pattern():
+    """Skipping hopeless fence openers yields exactly what one plain pattern scan yields."""
+    parts = ["`", "```", "````", "\n", "\n\n", "a", "| a | b |\n|---|---|\n", "| 1 | 2 |"]
+    for combo in itertools.product(parts, repeat=5):
+        text = "".join(combo)
+        assert [m.span() for m in rich_markdown._iter_rich_protected_regions(text)] == [
+            m.span() for m in rich_markdown._RICH_PROTECTED_REGION_RE.finditer(text)
+        ], repr(text)
 
 
 @pytest.mark.asyncio
