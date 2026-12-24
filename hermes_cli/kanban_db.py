@@ -1665,6 +1665,8 @@ def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
 
 def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
     with write_txn(conn):
+        if _task_status(conn, parent_id) == "expired":
+            raise ValueError(f"cannot unlink expired parent {parent_id}: its dependency must remain unsatisfied")
         cur = conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (parent_id, child_id),
         )
@@ -3982,8 +3984,10 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
 
 
 def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Hard-delete a task and its related rows in one txn; False when not found."""
+    """Hard-delete a non-expired task and its related rows; False when not found."""
     with write_txn(conn):
+        if _task_status(conn, task_id) == "expired":
+            raise ValueError(f"cannot delete expired task {task_id}: retirement evidence and dependencies must remain")
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cur.rowcount != 1:
             return False
