@@ -88,9 +88,10 @@ def test_both_transports_failing_names_both_and_suggests_config(monkeypatch):
 
 def test_opaque_sdk_rejection_is_reported_with_the_servers_status_and_body(monkeypatch, caplog):
     """mcp >= 2.0 folds a non-JSON 4xx into ``-32603 Server returned an error response``; the
-    warning and the both-transports ConnectionError must still name the HTTP status, the URL that
-    was requested and the body the server sent (#114350, #113359). A root that already carries the
-    status (httpx ``HTTPStatusError``) is left alone — no duplicated detail."""
+    both-transports ConnectionError and the DEBUG log must still name the HTTP status, the URL that
+    was requested and the body the server sent (#114350, #113359); the warning carries only the
+    status. A root that already carries the status (httpx ``HTTPStatusError``) is left alone — no
+    duplicated detail."""
     from tools.mcp_tool_errors import _make_http_rejection_recorder
     from tools.mcp_tool import sdk_httpx
 
@@ -122,11 +123,14 @@ def test_opaque_sdk_rejection_is_reported_with_the_servers_status_and_body(monke
             asyncio.run(task._run_http(dict(_CONFIG)))
         return str(info.value)
 
-    with caplog.at_level("WARNING", logger="tools.mcp_tool"):
+    with caplog.at_level("DEBUG", logger="tools.mcp_tool"):
         message = _connect_sees(recorded)
     detail = "Server returned an error response (HTTP 400 from POST http://127.0.0.1:1/mcp: " + body + ")"
     assert detail in message and "SSE: no sse" in message
-    assert any(detail in rec.getMessage() for rec in caplog.records), caplog.text
+    assert any(detail in rec.getMessage() for rec in caplog.records if rec.levelname == "DEBUG"), caplog.text
+    warnings = [rec.getMessage() for rec in caplog.records if rec.levelname in ("WARNING", "ERROR", "CRITICAL")]
+    assert any("HTTP 400" in line for line in warnings), caplog.text
+    assert not any(body in line for line in warnings), caplog.text
 
     # No rejection observed (the hook never fired): the SDK text stands alone, no fabricated detail.
     assert "Streamable HTTP: Server returned an error response; SSE" in _connect_sees({})

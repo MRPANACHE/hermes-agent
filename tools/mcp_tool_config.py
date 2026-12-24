@@ -15,17 +15,44 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from hermes_cli.stderr_timestamp import stamp_line, timestamp
-from tools.mcp_tool_common import _core, _env_ref_name, _prepend_path
+from tools.mcp_tool_common import _env_ref_name, _prepend_path
 
 logger = logging.getLogger("tools.mcp_tool")
 
 
-def _profile_log_suffix() -> str:
-    """Existing profile ID for MCP lifecycle logs, or empty outside a named profile scope."""
+def _profile_log_tag(home: Optional[str] = None) -> str:
+    """``[profile=<id>]`` for the profile of the current task (or of *home*); empty when there is
+    nothing to tell apart: an unrouted default process, or a home that is no profile."""
+    from agent.secret_scope import serves_routed_profile
     from hermes_constants import get_hermes_home, profile_name_for_home
-    scope = _core._mcp_registry_scope() or get_hermes_home()
-    profile_id = profile_name_for_home(scope)
-    return f" [profile={profile_id}]" if profile_id else ""
+    profile_id = profile_name_for_home(home or get_hermes_home())
+    if not profile_id or (profile_id == "default" and not serves_routed_profile()):
+        return ""
+    return f"[profile={profile_id}]"
+
+
+class _ProfileLogFilter(logging.Filter):
+    """Prefix every MCP record with its profile: a shared gateway serves same-named servers for
+    several profiles. ``extra={"mcp_home": ...}`` names the owner where the caller's context is not it."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Teardown and reaping run without any profile's context; no label beats a wrong one.
+        try:
+            if record.module != "mcp_tool_lifecycle" and record.funcName != "_stop_mcp_loop":
+                if tag := _profile_log_tag(getattr(record, "mcp_home", None)):
+                    if record.args:  # the message is %-formatted: keep a "%" in the name literal
+                        tag = tag.replace("%", "%%")
+                    record.msg = f"{tag} {record.msg}"
+        except Exception:
+            pass  # logging must never raise into the caller; the record passes unlabelled
+        return True
+
+
+_PROFILE_LOG_FILTER = _ProfileLogFilter()
+# Logger filters are not inherited, so each MCP logger name gets it.
+for _name in ("mcp_tool", "mcp_oauth", "mcp_oauth_manager", "mcp_oauth_provider", "mcp_liveness",
+              "mcp_schema_cache", "mcp_dashboard_oauth"):
+    logging.getLogger(f"tools.{_name}").addFilter(_PROFILE_LOG_FILTER)
 
 
 _mcp_stderr_log_fh: dict[str, Any] = {}  # profile home key -> handle
@@ -68,8 +95,10 @@ def _close_mcp_stderr_logs(*, scope: Optional[str] = None) -> None:
                 continue
             try:
                 fh.close()
-            except OSError:
-                logger.warning("Could not close MCP stderr log for %s", key, exc_info=True)
+            except OSError as exc:
+                logger.warning("Could not close MCP stderr log for %s: %s", key, type(exc).__name__,
+                               extra={"mcp_home": key})
+                logger.debug("MCP stderr log close error for %s", key, exc_info=True, extra={"mcp_home": key})
 
 
 class _StderrTee:
@@ -118,12 +147,12 @@ class _StderrTee:
 def _write_stderr_log_header(server_name: str) -> None:
     """Session marker so operators can find each server's output in the shared log; it leads with the
     same stamp as every server line (``_StderrTee``) so ``hermes logs mcp --since`` can filter it."""
-    logger.warning("Starting MCP server '%s'%s", server_name, _profile_log_suffix())
+    logger.warning("Starting MCP server '%s'", server_name)
     fh = _get_mcp_stderr_log()
     try:
-        fh.write(
-            f"\n{timestamp()} ===== starting MCP server '{server_name}'{_profile_log_suffix()} =====\n"
-        )
+        tag = _profile_log_tag()
+        label = f" {tag}" if tag else ""
+        fh.write(f"\n{timestamp()} ===== starting MCP server '{server_name}'{label} =====\n")
         fh.flush()
     except Exception:
         pass
@@ -520,14 +549,17 @@ def _packaged_npx_entry(command: str, args: list) -> Optional[tuple]:
     if not (exact and manifest.is_file()):
         install = [node, npm_cli, "install", "--prefix", str(prefix), "--no-save", "--ignore-scripts",
                    "--no-audit", "--no-fund", "--loglevel=error", spec]
+        failure = None
         try:
             result = subprocess.run(install, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                     stdin=subprocess.DEVNULL, timeout=600, check=False)
         except (subprocess.SubprocessError, OSError) as exc:  # hang, unwritable prefix, AV lock, node not startable
+            failure = type(exc).__name__
             result = subprocess.CompletedProcess(install, 1, "", str(exc))
         if result.returncode != 0 or not manifest.is_file():
             logger.warning("npm install of %s with the packaged node failed: %s", spec,
-                           (result.stderr or result.stdout).strip()[-500:])
+                           failure or f"exit {result.returncode}")
+            logger.debug("npm install of %s output: %s", spec, (result.stderr or result.stdout).strip()[-500:])
             if not manifest.is_file():
                 return None
     try:

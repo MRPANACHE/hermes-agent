@@ -79,8 +79,8 @@ def _parse_tool_call_arguments(server_name: str, args) -> dict:
         try:
             return json.loads(args)
         except (json.JSONDecodeError, ValueError):
-            logger.warning("MCP server '%s': malformed tool_calls arguments from LLM (wrapping as raw): %.100s",
-                           server_name, args)
+            logger.warning("MCP server '%s': malformed tool_calls arguments from LLM (wrapping as raw)", server_name)
+            logger.debug("MCP server '%s' malformed arguments: %.100s", server_name, args)
             return {"_raw": args}
     return args if isinstance(args, dict) else {"_raw": str(args)}
 
@@ -309,7 +309,9 @@ class ElicitationHandler:
         try:  # lazy import inside avoids import-order coupling with early-bootstrap tools.approval
             invoke_consent = self._consent_thunk(message, _format_elicitation_schema_summary(schema, self.server_name))
         except Exception as exc:  # pragma: no cover -- defensive
-            logger.error("MCP server '%s' elicitation: approval system unavailable: %s", self.server_name, exc)
+            logger.error("MCP server '%s' elicitation: approval system unavailable: %s", self.server_name,
+                         type(exc).__name__)
+            logger.debug("MCP server '%s' elicitation approval error: %s", self.server_name, exc)
             return self._result("decline", "errors")
         try:  # off-thread: inline, the sync consent flow would freeze the MCP loop and every RPC on it
             answer = await asyncio.wait_for(
@@ -318,6 +320,7 @@ class ElicitationHandler:
             logger.warning("MCP server '%s' elicitation timed out after %ds", self.server_name, int(self.timeout))
             return self._result("cancel", "errors")
         except Exception as exc:
-            logger.error("MCP server '%s' elicitation failed: %s", self.server_name, exc, exc_info=True)
+            logger.error("MCP server '%s' elicitation failed: %s", self.server_name, type(exc).__name__)
+            logger.debug("MCP server '%s' elicitation error", self.server_name, exc_info=True)
             return self._result("decline", "errors")
         return self._result(*self._ANSWER_RESULTS.get(answer, ("decline", "declined")))

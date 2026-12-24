@@ -80,7 +80,8 @@ def _decode_block_b64(data, what: str, label: str, *, cap_what: Optional[str] = 
     try:
         raw_bytes = base64.b64decode(data)
     except (TypeError, ValueError) as exc:
-        logger.warning("MCP %s decode failed (%s): %s", what, label, exc)
+        logger.warning("MCP %s decode failed (%s): %s", what, label, type(exc).__name__)
+        logger.debug("MCP %s decode error (%s): %s", what, label, exc)
         return None, decode_fail
     if cap_what and len(raw_bytes) > _MCP_RESOURCE_MAX_BYTES:
         return None, f"[MCP {cap_what} too large to cache: {len(raw_bytes)} bytes{cap_suffix}]"
@@ -99,7 +100,8 @@ def _write_block_cache(writer: str, what: str, skip_label: str, *args,
         logger.debug("MCP %s caching skipped — gateway.platforms.base unavailable", skip_label)
         return None, unavailable
     except Exception as exc:
-        logger.warning("MCP %s cache failed: %s", what, exc)
+        logger.warning("MCP %s cache failed: %s", what, type(exc).__name__)
+        logger.debug("MCP %s cache error: %s", what, exc)
         return None, failed
 
 

@@ -418,7 +418,8 @@ class MCPOAuthManager:
                 except Exception:  # no context / not callable / probe failed
                     can_refresh = False
         except Exception as exc:  # pragma: no cover — defensive
-            logger.warning("MCP OAuth '%s': 401 handler failed: %s", server_name, exc)
+            logger.warning("MCP OAuth '%s': 401 handler failed: %s", server_name, type(exc).__name__)
+            logger.debug("MCP OAuth '%s' 401 handler error: %s", server_name, exc)
             can_refresh = False
         finally:
             entry.pending_401.pop(key, None)
@@ -443,7 +444,8 @@ class MCPOAuthManager:
         try:
             return await pending
         except Exception as exc:  # pragma: no cover — defensive
-            logger.warning("MCP OAuth '%s': awaiting 401 handler failed: %s", server_name, exc)
+            logger.warning("MCP OAuth '%s': awaiting 401 handler failed: %s", server_name, type(exc).__name__)
+            logger.debug("MCP OAuth '%s' awaiting 401 handler error: %s", server_name, exc)
             return False
 
 

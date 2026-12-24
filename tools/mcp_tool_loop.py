@@ -287,12 +287,14 @@ def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
             except TimeoutError:
                 logger.warning("Timed out waiting for MCP loop drain after %.1fs", _core._MCP_LOOP_DRAIN_TIMEOUT + 1)
             except BaseException as exc:
-                logger.warning("Error draining MCP loop tasks: %s", exc)
+                logger.warning("Error draining MCP loop tasks: %s", type(exc).__name__)
+                logger.debug("Error draining MCP loop tasks: %s", exc)
     elif not loop.is_closed():
         try:
             loop.run_until_complete(_lifecycle._drain_mcp_loop_tasks(timeout=_core._MCP_LOOP_DRAIN_TIMEOUT))
         except BaseException as exc:
-            logger.warning("Error draining stopped MCP loop tasks: %s", exc)
+            logger.warning("Error draining stopped MCP loop tasks: %s", type(exc).__name__)
+            logger.debug("Error draining stopped MCP loop tasks: %s", exc)
     if future is None and loop.is_running():  # drain-and-stop wasn't scheduled: stop it ourselves
         loop.call_soon_threadsafe(loop.stop)
     if thread is not None:
@@ -302,7 +304,8 @@ def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
     try:
         loop.close()
     except Exception as exc:
-        logger.warning("Unable to close MCP event loop cleanly: %s", exc)
+        logger.warning("Unable to close MCP event loop cleanly: %s", type(exc).__name__)
+        logger.debug("Unable to close MCP event loop cleanly: %s", exc)
     # The loop is gone, so no session can be in flight: reap active too.
     _lifecycle._kill_orphaned_mcp_children(include_active=True)
     return True

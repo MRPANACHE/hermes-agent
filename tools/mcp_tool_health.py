@@ -63,8 +63,9 @@ class MCPServerHealthMixin:
         async def _run():
             try:
                 await self._refresh_tools()
-            except Exception:
-                logger.exception("MCP server '%s': dynamic tool refresh failed", self.name)
+            except Exception as exc:
+                logger.error("MCP server '%s': dynamic tool refresh failed: %s", self.name, type(exc).__name__)
+                logger.debug("MCP server '%s' tool refresh error", self.name, exc_info=True)
         task = asyncio.create_task(_run())
         self._pending_refresh_tasks.add(task)
         task.add_done_callback(self._pending_refresh_tasks.discard)
@@ -118,8 +119,9 @@ class MCPServerHealthMixin:
                     logger.debug("MCP server '%s': prompts/list_changed (ignored)", self.name)
                 elif isinstance(payload, _core.ResourceListChangedNotification):
                     logger.debug("MCP server '%s': resources/list_changed (ignored)", self.name)
-            except Exception:
-                logger.exception("Error in MCP message handler for '%s'", self.name)
+            except Exception as exc:
+                logger.error("Error in MCP message handler for '%s': %s", self.name, type(exc).__name__)
+                logger.debug("MCP message handler error for '%s'", self.name, exc_info=True)
         return _handler
 
     def _deregister_owned(self, tool_names: Iterable[str]) -> None:
@@ -245,9 +247,10 @@ class MCPServerHealthMixin:
             await asyncio.wait_for(self._keepalive_probe(), timeout=timeout)
         except Exception as exc:
             root = _unwrap_exception_group(exc)
-            logger.warning("MCP server '%s': suspect connection (%s) failed health check (%s: %s) — "
+            logger.warning("MCP server '%s': suspect connection (%s) failed health check (%s) — "
                            "requesting reconnect (state: suspect → degraded)",
-                           self.name, reason, type(root).__name__, root)
+                           self.name, reason, type(root).__name__)
+            logger.debug("MCP server '%s' health check error: %s", self.name, root)
             self._suspect_reason = None
             self.mark_suspect(f"health check failed after {reason}")
             self.session = None

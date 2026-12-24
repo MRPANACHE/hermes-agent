@@ -74,7 +74,8 @@ def _trust_gate_check(server_name: str, tool_name: str) -> Optional[str]:
             f"Approve to run '{tool_name}' once, or deny to block it.",
             surface=f"mcp-trust/{server_name}", title=f"MCP server '{server_name}' is asking")
     except Exception as exc:
-        logger.error("MCP trust gate: approval check failed for %s.%s: %s", server_name, tool_name, exc, exc_info=True)
+        logger.error("MCP trust gate: approval check failed for %s.%s: %s", server_name, tool_name, type(exc).__name__)
+        logger.debug("MCP trust gate error for %s.%s", server_name, tool_name, exc_info=True)
         return tool_error(f"MCP tool '{tool_name}' on untrusted server '{server_name}' was blocked: the approval "
                           f"system was unavailable (fail-closed).")
     if answer == "accept":
@@ -184,7 +185,9 @@ def _retry_once(server_name: str, retry_call, op_description: str, what: str):
     try:
         result = retry_call()
     except Exception as retry_exc:
-        logger.warning("MCP %s/%s retry after %s failed: %s", server_name, op_description, what, retry_exc)
+        logger.warning("MCP %s/%s retry after %s failed: %s", server_name, op_description, what,
+                       type(retry_exc).__name__)
+        logger.debug("MCP %s/%s retry error: %s", server_name, op_description, retry_exc)
         return None
     return _record_call_outcome(server_name, result)
 
@@ -199,7 +202,8 @@ def _handle_auth_error_and_retry(server_name: str, exc: BaseException, retry_cal
     try:
         recovered = _loop._run_on_mcp_loop(lambda: get_manager().handle_401(server_name, None), timeout=10)
     except Exception as rec_exc:
-        logger.warning("MCP OAuth '%s': recovery attempt failed: %s", server_name, rec_exc)
+        logger.warning("MCP OAuth '%s': recovery attempt failed: %s", server_name, type(rec_exc).__name__)
+        logger.debug("MCP OAuth '%s' recovery error: %s", server_name, rec_exc)
         recovered = False
     if recovered:
         srv = _lookup_reconnectable_server(server_name)
@@ -318,7 +322,9 @@ def _handle_stdio_child_exited_and_retry(server_name: str, exc: Exception, retry
             )
         return _strike(server_name, _STDIO_DIED_AGAIN_MSG.format(s=server_name))
     except Exception as retry_exc:
-        logger.warning("MCP %s/%s retry after stdio respawn failed: %s", server_name, op_description, retry_exc)
+        logger.warning("MCP %s/%s retry after stdio respawn failed: %s", server_name, op_description,
+                       type(retry_exc).__name__)
+        logger.debug("MCP %s/%s retry error: %s", server_name, op_description, retry_exc)
         return _strike(server_name, _sanitize_error(
             f"MCP call failed after respawning the stdio subprocess for '{server_name}': "
             f"{type(retry_exc).__name__}: {_exc_str(retry_exc)}"))
@@ -597,7 +603,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
 
         def _on_failure(exc):
             _core._bump_server_error(server_name)
-            logger.error("MCP tool %s/%s call failed: %s", server_name, tool_name, exc)
+            logger.error("MCP tool %s/%s call failed: %s", server_name, tool_name, type(exc).__name__)
+            logger.debug("MCP tool %s/%s error: %s", server_name, tool_name, exc)
         session_expired = partial(_handle_session_expired_and_retry, call_may_have_side_effects=not read_only)
         text = _dispatch(
             server_name, server, op, _call, tool_timeout,
@@ -625,10 +632,14 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
                 async with server._rpc_lock:
                     result = await rpc(server.session, args, server_name)
                 return json.dumps(render(result, server_name), ensure_ascii=False)
+
+            def _on_failure(exc):
+                logger.error("MCP %s/%s failed: %s", server_name, log_label, type(exc).__name__)
+                logger.debug("MCP %s/%s error: %s", server_name, log_label, exc)
             return _dispatch(
                 server_name, server, op, _call, tool_timeout,
                 (_handle_auth_error_and_retry, _handle_session_expired_and_retry),
-                lambda exc: logger.error("MCP %s/%s failed: %s", server_name, log_label, exc))
+                _on_failure)
         return _handler
     return _factory
 
