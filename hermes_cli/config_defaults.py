@@ -1826,6 +1826,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Run the dispatcher inside the gateway process (~300µs per idle tick). False only if you
         # run it as a separate unit or don't want the gateway spawning workers.
         "dispatch_in_gateway": True,
+        # Assignee-scoped compatibility route; never fallback after ambiguous owner admission.
+        "worker_transport": "gateway",  # gateway | cli (older release or no gateway)
         # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
         # sdlc-review skill. Disable where every review is done manually from the dashboard.
         "review_dispatch": True,
@@ -1834,6 +1836,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
         # crashed) for the same task/profile. Reassignment resets the streak.
         "failure_limit": 2,
+        # Admission-only; activation uses the existing qualified updater route.
+        "hard_run_limits": False,
+        # Operator-approved overrides expire with their exact Amsterdam date.
+        "daily_run_hours_overrides": {},
+        # Integer percent of the day budget one profile may use, e.g. {"otto": 25}.
+        "daily_run_share_per_assignee": {},
         # Worker stdout/stderr log rotation at spawn time (2 MiB + one backup). Raise to keep more
         # early failure evidence from long-running workers.
         "worker_log_rotate_bytes": 2 * 1024 * 1024,
@@ -1844,9 +1852,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Assignee when the orchestrator can't match one to an installed profile; "" = default
         # profile. A task never ends up with assignee=None.
         "default_assignee": "",
-        # Global cap: positive int = the HOST never has more than N tasks 'running' across all
-        # boards and both dispatch lanes. None = ~MemTotal / 512 MiB clamped to [2, 8]; where
-        # MemTotal is unreadable (macOS/Windows) None means no cap.
         # Global concurrency cap (#33488): when set to a positive int, the HOST never has more than N tasks
         # in 'running' at once — counted across every active board and across both the ready and review
         # dispatch lanes (workers are OS processes sharing one machine's memory, so the cap bounds the
