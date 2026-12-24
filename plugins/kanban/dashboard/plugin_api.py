@@ -719,7 +719,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
 
 @router.delete("/tasks/{task_id}")
 def delete_task(task_id: str, board: Optional[str] = Query(None)):
-    with _board_conn(board) as (board, conn):
+    with _board_conn(board) as (board, conn), _map_errors(409, ValueError):
         if not kanban_db.delete_task(conn, task_id):
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
         return {"deleted": True, "task_id": task_id}
@@ -750,7 +750,7 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
         prev = conn.execute(
             "SELECT status, current_run_id, worker_pid, claim_lock, worker_started_at FROM tasks WHERE id = ?",
             (task_id,)).fetchone()
-        if prev is None:
+        if prev is None or prev["status"] == "expired":
             return False
         if prev["status"] == "running" and new_status == "ready":
             resume_status = kanban_db._retry_status_for_run(conn, task_id, prev["current_run_id"])
@@ -824,7 +824,7 @@ def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
 
 @router.delete("/links")
 def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: Optional[str] = Query(None)):
-    with _board_conn(board) as (board, conn):
+    with _board_conn(board) as (board, conn), _map_errors(409, ValueError):
         return {"ok": bool(kanban_db.unlink_tasks(conn, parent_id, child_id))}
 
 

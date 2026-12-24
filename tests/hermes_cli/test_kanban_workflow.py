@@ -44,8 +44,9 @@ def _all_tool_schemas():
             yield value
 
 
-def test_archive_is_always_a_manual_move():
-    assert all(W.can_move(k, kw.ARCHIVED) for k in W.keys())
+def test_archive_is_manual_move_except_for_expired():
+    assert all(W.can_move(k, kw.ARCHIVED) for k in W.keys() if k != "expired")
+    assert not W.can_move("expired", kw.ARCHIVED)
     assert not any(W.can_move(k, "running") for k in W.keys())
 
 
@@ -53,7 +54,7 @@ def test_can_move_is_total_over_task_statuses():
     # Every value tasks.status can hold is a valid source; a same-column drop is not a move.
     for src in kb.VALID_STATUSES:
         assert not W.can_move(src, src)
-        assert any(W.can_move(src, dst) for dst in kb.VALID_STATUSES)
+        assert any(W.can_move(src, dst) for dst in kb.VALID_STATUSES) == (src != "expired")
 
 
 @pytest.mark.parametrize("call", [
