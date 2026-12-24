@@ -1,4 +1,4 @@
-"""Administrative retirement without satisfying dependency edges."""
+"""Task retirement and hard deletion, preserving unsatisfied retirement edges."""
 from __future__ import annotations
 
 import json
@@ -48,4 +48,38 @@ def retire_scheduled_task(conn: sqlite3.Connection, task_id: str, *, actor: str,
         if changed != 1:
             return False
         kb._append_event(conn, task_id, "expired", {"actor": actor.strip(), "reason": reason.strip()})
+    return True
+
+
+def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
+    """Delete every row referencing ``task_id`` (schema has no ON DELETE CASCADE)."""
+    conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
+    for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs"):
+        conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
+
+
+def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Hard-delete only archived tasks on the CLI's two-step deletion route."""
+    from hermes_cli import kanban_db as kb
+
+    with kb.write_txn(conn):
+        if kb._task_status(conn, task_id) != "archived":
+            return False
+        _delete_task_relations(conn, task_id)
+        cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        return cur.rowcount == 1
+
+
+def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Hard-delete a non-expired task and its related rows; False when not found."""
+    from hermes_cli import kanban_db as kb
+
+    with kb.write_txn(conn):
+        if kb._task_status(conn, task_id) == "expired":
+            raise ValueError(f"cannot delete expired task {task_id}: retirement evidence and dependencies must remain")
+        cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        if cur.rowcount != 1:
+            return False
+        _delete_task_relations(conn, task_id)
+    kb.recompute_ready(conn)
     return True
