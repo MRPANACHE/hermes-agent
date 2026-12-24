@@ -515,7 +515,8 @@ class MCPServerTransportMixin:
             from tools.mcp_oauth_manager import get_manager
             return get_manager().get_or_build_provider(self.name, url, config.get("oauth"))
         except Exception as exc:
-            logger.warning("MCP OAuth setup failed for '%s': %s", self.name, exc)
+            logger.warning("MCP OAuth setup failed for '%s': %s", self.name, type(exc).__name__)
+            logger.debug("MCP server '%s' OAuth setup error: %s", self.name, exc)
             raise
 
     def _sse_transport(self, url: str, headers: dict, connect_timeout: float,
@@ -634,11 +635,14 @@ class MCPServerTransportMixin:
                     raise ConnectionError(f"MCP server '{self.name}': Streamable HTTP connect failed "
                                           f"({http_detail})") from exc
                 raise
+            root = _unwrap_exception_group(exc)
+            status = self._http_rejection.get("status") or getattr(getattr(root, "response", None), "status_code", None)
             logger.warning(
                 "MCP server '%s': Streamable HTTP rejected the initial connect (%s) — retrying "
                 "over SSE. If this connects, set `transport: sse` for this server in config.yaml "
                 "to skip the failed attempt on future startups.",
-                self.name, http_detail)
+                self.name, f"{type(root).__name__}, HTTP {status}" if status else type(root).__name__)
+            logger.debug("MCP server '%s' Streamable HTTP rejection: %s", self.name, http_detail)
             try:
                 self._sse_fallback = True
                 return await self._serve_transport(self._sse_transport(*common), "SSE", float(connect_timeout))

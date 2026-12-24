@@ -390,7 +390,8 @@ def _read_json(path: Path) -> dict | None:
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
     except (json.JSONDecodeError, OSError) as exc:
-        logger.warning("Failed to read %s: %s", path, exc)
+        logger.warning("Failed to read %s: %s", path, type(exc).__name__)
+        logger.debug("Read error for %s: %s", path, exc)
         return None
 
 
@@ -458,10 +459,12 @@ class HermesTokenStorage:
         except (ValueError, TypeError, KeyError) as exc:
             # A pydantic ValidationError's str() echoes the raw input (the token material); log
             # only which fields failed.
-            detail = exc
+            detail = type(exc).__name__
             if hasattr(exc, "errors"):  # pydantic ValidationError
                 detail = "validation failed for " + ", ".join(
                     ".".join(map(str, e.get("loc", ()))) for e in exc.errors(include_input=False))
+            else:
+                logger.debug("Validation error for %s at %s: %s", label, path, exc)
             logger.warning("Corrupt %s at %s -- ignoring: %s", label, path, detail)
             return None
 
@@ -530,7 +533,8 @@ class HermesTokenStorage:
         try:
             _write_json(self._tokens_path(), data)
         except OSError as exc:
-            logger.warning("Could not strip refresh token for %s: %s", self._server_name, exc)
+            logger.warning("Could not strip refresh token for %s: %s", self._server_name, type(exc).__name__)
+            logger.debug("Refresh token strip error for %s: %s", self._server_name, exc)
             return
         logger.info("Removed issuer-mismatched refresh token for %s (re-authorization will be required "
                     "when the access token expires)", self._server_name)
@@ -622,7 +626,8 @@ class HermesTokenStorage:
                 with os.fdopen(fd, "wb") as fh:
                     fh.write(data)
             except OSError as exc:
-                logger.warning("Failed to restore OAuth state %s: %s", fname, exc)
+                logger.warning("Failed to restore OAuth state %s: %s", fname, type(exc).__name__)
+                logger.debug("OAuth state restore error for %s: %s", fname, exc)
 
     def poison_client_registration(self) -> bool:
         """Discard a dead DCR client (``invalid_client`` at the token endpoint) plus stale ``meta.json``
@@ -635,7 +640,8 @@ class HermesTokenStorage:
         try:
             backup.write_bytes(client_path.read_bytes())
         except OSError as exc:  # non-fatal — proceed with the removal anyway
-            logger.warning("Could not back up client info at %s: %s", client_path, exc)
+            logger.warning("Could not back up client info at %s: %s", client_path, type(exc).__name__)
+            logger.debug("Client info backup error at %s: %s", client_path, exc)
         client_path.unlink(missing_ok=True)
         self._meta_path().unlink(missing_ok=True)
         logger.warning(
@@ -1179,7 +1185,9 @@ def _invalidate_tokens_on_client_change(
             path.unlink()
             removed = True
         except OSError as exc:  # non-fatal — stale tokens fail later anyway
-            logger.warning("MCP OAuth '%s': could not remove stale %s after client change: %s", storage._server_name, path.name, exc)
+            logger.warning("MCP OAuth '%s': could not remove stale %s after client change: %s",
+                           storage._server_name, path.name, type(exc).__name__)
+            logger.debug("MCP OAuth '%s' stale %s removal error: %s", storage._server_name, path.name, exc)
     if removed:
         logger.warning(
             "MCP OAuth '%s': configured OAuth client changed (client_id %r -> %r); discarded tokens minted under "

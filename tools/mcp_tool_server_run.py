@@ -12,6 +12,7 @@ from tools.mcp_tool_common import _core, _get_lifecycle_seconds, _jittered, _res
 from tools import mcp_tool_errors as _errors
 from tools import mcp_tool_registration as _registration
 from tools import mcp_tool_sampling as _sampling
+from tools.mcp_tool_scope import _key_scope
 
 logger = logging.getLogger("tools.mcp_tool")
 
@@ -137,8 +138,9 @@ class MCPServerRunMixin:
                     except Exception as exc:
                         root = _errors._unwrap_exception_group(exc)
                         logger.warning("MCP server '%s' keepalive failed, triggering reconnect (state: connected → "
-                                       "degraded): %s: %s", self.name, type(root).__name__, root)
-                        self.mark_suspect(f"keepalive failed: {type(root).__name__}: {root}")
+                                       "degraded): %s", self.name, type(root).__name__)
+                        logger.debug("MCP server '%s' keepalive error: %s", self.name, root)
+                        self.mark_suspect(f"keepalive failed: {type(root).__name__}")
                         self._reconnect_event.set()
                         break
                     # Survived a full keepalive interval: real proof of health.
@@ -170,15 +172,18 @@ class MCPServerRunMixin:
         self._reconnect_event.clear()
         return "reconnect"
 
-    def _log_park(self, msg: str, *args) -> None:
+    def _log_park(self, msg: str, *args, exc: Optional[BaseException] = None) -> None:
         """Park chatter control (#115713): re-parking a server that never revived is not a state
         transition — ``hermes mcp list`` already surfaces the parked state, so one identical
         WARNING per self-probe carries no new information. The first park (and the revived line
         in ``_mark_session_proven``) stays a WARNING; an identical repeat while still parked is
         demoted to DEBUG so a long-lived gateway's error log is not flooded (10k+ identical
         lines/month). A park for a DIFFERENT reason (auth error after connection refused) is new
-        information and warns again."""
+        information and warns again. ``exc`` text can carry a payload: it keys the dedupe but is DEBUG only."""
         line = msg % args if args else msg
+        if exc is not None:
+            line = f"{line}: {exc}"
+            logger.debug("MCP server '%s' park error: %s", self.name, exc)
         if self._was_parked and line == self._last_park_line:
             logger.debug(msg, *args)
         else:
@@ -294,7 +299,8 @@ class MCPServerRunMixin:
                     client_cert=_errors._resolve_client_cert(self.name, config),
                     strict_redirect_headers=bool(config.get("strict_redirect_headers")))
         except (_errors.InvalidMcpUrlError, _errors.NonMcpEndpointError) as exc:
-            logger.warning("%s", exc)
+            logger.warning("MCP server '%s' preflight failed: %s", self.name, type(exc).__name__)
+            logger.debug("MCP server '%s' preflight error: %s", self.name, exc)
             self._publish_error(exc)  # fail fast and non-retryably
             return False
         return True
@@ -446,7 +452,8 @@ class MCPServerRunMixin:
         failure_class = _errors._classify_mcp_failure(root)
         if self._is_recycled_stdio():
             logger.warning("MCP server '%s': lazy reconnect after stdio recycle failed, marking unavailable "
-                           "while retrying: %s: %s", self.name, type(root).__name__, root)
+                           "while retrying: %s", self.name, type(root).__name__)
+            logger.debug("MCP server '%s' reconnect error: %s", self.name, root)
             self._recycled_reason = None
         # Initial-connect ladder (a startup blip must not kill the server); gated on
         # _ever_connected, not _ready (which clears every reconnect cycle).
@@ -468,9 +475,11 @@ class MCPServerRunMixin:
         if self._reconnect_retries > _core._MAX_RECONNECT_RETRIES:
             self._log_park(
                 "MCP server '%s' failed after %d reconnection attempts, parking; will self-probe every %ds "
-                "until it recovers (state: degraded → parked): %s: %s",
-                self.name, _core._MAX_RECONNECT_RETRIES, _core._PARKED_RETRY_INTERVAL, type(root).__name__, root)
+                "until it recovers (state: degraded → parked): %s",
+                self.name, _core._MAX_RECONNECT_RETRIES, _core._PARKED_RETRY_INTERVAL, type(root).__name__, exc=root)
             return await self._park_and_rearm("from parked state", budget)
+        logger.warning("MCP server '%s' retrying connection (attempt %d/%d)",
+                       self.name, self._reconnect_retries, _core._MAX_RECONNECT_RETRIES)
         logger.debug("MCP server '%s' connection lost (attempt %d/%d), reconnecting in %.0fs: %s: %s",
                      self.name, self._reconnect_retries, _core._MAX_RECONNECT_RETRIES, budget.backoff,
                      type(root).__name__, root)
@@ -485,17 +494,19 @@ class MCPServerRunMixin:
             detail = (f"authentication, parking until credentials change; re-authenticate with "
                       f"`hermes mcp login {self.name}`" if _errors._is_auth_error(root)
                       else "connection with a permanent error, parking without retries")
-            self._log_park("MCP server '%s' failed initial %s (state: connecting → parked): %s: %s",
-                           self.name, detail, type(root).__name__, root)
+            self._log_park("MCP server '%s' failed initial %s (state: connecting → parked): %s",
+                           self.name, detail, type(root).__name__, exc=root)
             self._arm_auth_park(root)
             return await self._park_initial_failure(exc, "after permanent initial failure", budget)
         budget.initial_retries += 1
         if budget.initial_retries > _core._MAX_INITIAL_CONNECT_RETRIES:
             self._log_park(
                 "MCP server '%s' failed initial connection after %d attempts, parking until a reconnect is "
-                "requested (state: connecting → parked): %s: %s",
-                self.name, _core._MAX_INITIAL_CONNECT_RETRIES, type(root).__name__, root)
+                "requested (state: connecting → parked): %s",
+                self.name, _core._MAX_INITIAL_CONNECT_RETRIES, type(root).__name__, exc=root)
             return await self._park_initial_failure(exc, "after initial connection failures", budget)
+        logger.warning("MCP server '%s' retrying initial connection (attempt %d/%d)",
+                       self.name, budget.initial_retries, _core._MAX_INITIAL_CONNECT_RETRIES)
         logger.debug(
             "MCP server '%s' initial connection failed (attempt %d/%d), retrying in %.0fs: %s: %s",
             self.name, budget.initial_retries, _core._MAX_INITIAL_CONNECT_RETRIES, budget.backoff,
@@ -510,18 +521,19 @@ class MCPServerRunMixin:
         # credentials: grant ONE suspect+reconnect cycle first.
         if _errors._is_auth_error(root) and self._session_proven and not self._permanent_grace_used:
             self._permanent_grace_used = True
-            self.mark_suspect(f"auth error on proven session: {root}")
+            self.mark_suspect(f"auth error on proven session: {type(root).__name__}")
             logger.warning(
                 "MCP server '%s': auth error on a previously healthy session — marking suspect and forcing "
-                "one reconnect instead of parking (state: connected → suspect): %s: %s",
-                self.name, type(root).__name__, root)
+                "one reconnect instead of parking (state: connected → suspect): %s",
+                self.name, type(root).__name__)
+            logger.debug("MCP server '%s' auth error: %s", self.name, root)
             self._reconnect_retries, budget.backoff = 0, 1.0
             await asyncio.sleep(_jittered(1.0))
             return not self._shutdown_event.is_set()
         # Deterministic failure on a working server: park now.
         self._log_park(
             "MCP server '%s' hit a permanent error, parking without retries; will self-probe every %ds "
-            "(state: connected → parked): %s: %s", self.name, _core._PARKED_RETRY_INTERVAL, type(root).__name__, root)
+            "(state: connected → parked): %s", self.name, _core._PARKED_RETRY_INTERVAL, type(root).__name__, exc=root)
         self._arm_auth_park(root)
         return await self._park_and_rearm("from parked state (permanent error)", budget)
 
@@ -561,7 +573,11 @@ class MCPServerRunMixin:
             try:
                 await asyncio.wait_for(self._task, timeout=10)
             except TimeoutError:
-                logger.warning("MCP server '%s' shutdown timed out, cancelling task", self.name)
+                # Shutdown runs outside the owner's context: name the owner from the connection key.
+                with _core._lock:
+                    home = next((_key_scope(k) for k, s in _core._servers.items() if s is self), None)
+                logger.warning("MCP server '%s' shutdown timed out, cancelling task", self.name,
+                               extra={"mcp_home": home})
                 self._task.cancel()
                 try:
                     await self._task

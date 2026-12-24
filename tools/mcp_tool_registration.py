@@ -459,7 +459,8 @@ def _adopter_identity_digest(server_name: str, config: dict) -> str | None:
         return None
     except Exception as exc:  # fail closed for this server; the others still adopt
         logger.warning("MCP server '%s': cannot resolve this profile's connection identity (%s); "
-                       "not adopting another profile's connection", server_name, exc)
+                       "not adopting another profile's connection", server_name, type(exc).__name__)
+        logger.debug("MCP server '%s' connection identity error: %s", server_name, exc)
         return None
     return _identity_digest(inputs)
 

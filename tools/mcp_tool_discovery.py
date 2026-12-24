@@ -202,7 +202,8 @@ def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bo
     try:
         return bool(_loop._run_on_mcp_loop(_await_ready, timeout=_core._RECYCLED_RECONNECT_TIMEOUT))
     except Exception as exc:
-        logger.warning("MCP server '%s': lazy reconnect after stdio recycle failed: %s", server_name, exc)
+        logger.warning("MCP server '%s': lazy reconnect after stdio recycle failed: %s", server_name, type(exc).__name__)
+        logger.debug("MCP server '%s' lazy reconnect error: %s", server_name, exc)
         return False
 
 
@@ -282,8 +283,9 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
         _loop._run_on_mcp_loop(lambda: _discover_and_register_server(server_name, config),
                                timeout=float(connect_timeout) + 30.0)
     except BaseException as exc:
-        logger.warning("Lazy MCP connect failed for '%s': %s%s",
-                       server_name, _note_connect_failure(server_name, exc), _stderr_tail_note(server_name))
+        message = _note_connect_failure(server_name, exc)
+        logger.warning("Lazy MCP connect failed for '%s': %s", server_name, type(exc).__name__)
+        logger.debug("MCP server '%s' connect error: %s%s", server_name, message, _stderr_tail_note(server_name))
         return False
     _note_connect_success(server_name)
     with _core._lock:
@@ -422,7 +424,8 @@ def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, d
         try:
             names = _registration._register_from_cache_sync(name, cfg, entry)
         except Exception as exc:
-            logger.warning("Failed lazy MCP registration for '%s': %s", name, exc)
+            logger.warning("Failed lazy MCP registration for '%s': %s", name, type(exc).__name__)
+            logger.debug("MCP server '%s' lazy registration error: %s", name, exc)
             with _core._lock:
                 _core._server_connecting.add(_server_key(name))
             continue
@@ -454,11 +457,9 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
         return_exceptions=True)
     for name, result in zip(new_servers, results):
         if isinstance(result, BaseException):
-            command = new_servers.get(name, {}).get("command")
             message = _note_connect_failure(name, result)
-            logger.warning("Failed to connect to MCP server '%s'%s: %s%s",
-                           name, f" (command={command})" if command else "", message,
-                           _stderr_tail_note(name))
+            logger.warning("Failed to connect to MCP server '%s': %s", name, type(result).__name__)
+            logger.debug("MCP server '%s' connect error: %s%s", name, message, _stderr_tail_note(name))
         else:
             _note_connect_success(name)
 
