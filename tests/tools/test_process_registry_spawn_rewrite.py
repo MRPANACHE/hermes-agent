@@ -39,11 +39,12 @@ class TestSpawnRewriteCompoundBackground:
 
         # De ownership-supervisor is een aparte spawn; dit contract gaat over
         # precies één shellcommando, niet over het aantal lifecycle-kinderen.
-        shell_commands = [args for args in captured_cmd if args[:2] == ["/bin/bash", "-lic"]]
+        # Van achteren tellen: voor de shell staat een ``nice``-voorvoegsel.
+        shell_commands = [args for args in captured_cmd if args[-3:-1] == ["/bin/bash", "-lic"]]
         assert len(shell_commands) == 1
         shell_cmd = shell_commands[0]
         # The command passed to Popen should be the REWRITTEN version
-        assert "&& { node server.js &>/tmp/srv.log & }" in shell_cmd[2]
+        assert "&& { node server.js &>/tmp/srv.log & }" in shell_cmd[-1]
 
 
     def test_pty_path_uses_rewritten_command(self, registry):
@@ -70,6 +71,6 @@ class TestSpawnRewriteCompoundBackground:
         assert mock_pty_module.PtyProcess.spawn.called, \
             "PTY spawn should have been attempted"
         pty_args = mock_pty_module.PtyProcess.spawn.call_args[0][0]
-        assert "&& { node server.js & }" in pty_args[2], \
-            f"PTY path should use rewritten command, got: {pty_args[2]}"
+        assert "&& { node server.js & }" in pty_args[-1], \
+            f"PTY path should use rewritten command, got: {pty_args[-1]}"
         assert session.command == "cd /app && node server.js &"
