@@ -21,11 +21,12 @@ from tools.mcp_tool_handlers import _make_tool_handler
 from tools.mcp_tool_scope import _server_key
 
 SERVER = '''
-import os, sys
+import os, sys, time
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 with open(sys.argv[1], "a") as f:
     f.write(f"{os.getpid()}\\n")
+time.sleep(1)  # keep the wake in flight long enough for a second caller to arrive
 app = MCPServer("bridge")
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -54,26 +55,27 @@ def test_concurrent_wake_of_recycled_stdio_server(tmp_path, monkeypatch, callers
     handler = _make_tool_handler("bridge", "lookup", 30)
     try:
         wait_until(lambda: task.session is not None, what="first spawn up")  # first spawn up
-        wait_until(lambda: task.session is None and task._is_recycled_stdio(),
-                   what="server recycled when idle")  # recycled when idle
-        assert len(spawned()) == 1
+        # Two rounds: a wake must also leave the server wakeable after the next recycle.
+        for spawns in (1, 2):
+            wait_until(lambda: task.session is None and task._is_recycled_stdio(),
+                       what="server recycled when idle")
+            assert len(spawned()) == spawns
 
-        results = {}
-        t1 = threading.Thread(target=lambda: results.update(call1=handler({})))
-        t1.start()
-        wait_until(lambda: len(spawned()) == 2, what="call 1 woke the server")  # call 1 woke it; child up
-        if callers == 2:
-            t2 = threading.Thread(target=lambda: results.update(call2=handler({})))
-            t2.start()
-            t2.join(60)
-        t1.join(60)
-        # Quiescence window: a buggy wake tears the fresh session down and spawns again
-        # after the calls return; there is no event for "nothing further happens".
-        time.sleep(2)  # health: allow HX013 -- the settle window IS the behaviour under test
-        short = {k: ("result" if '"result"' in v else v.split('"error": "')[1][:80]) for k, v in sorted(results.items())}
-        print(f"\ncallers={callers} spawns={len(spawned())} {short}")
-        assert len(spawned()) == 2                      # expected: the wake spawns one child
-        assert all('"result"' in r for r in results.values())
+            results = {}
+            t1 = threading.Thread(target=lambda: results.update(call1=handler({})))
+            t1.start()
+            wait_until(lambda: len(spawned()) == spawns + 1, what="call 1 woke the server")
+            if callers == 2:
+                t2 = threading.Thread(target=lambda: results.update(call2=handler({})))
+                t2.start()
+                t2.join(60)
+            t1.join(60)
+            # Quiescence window: a buggy wake tears the fresh session down and spawns again
+            # after the calls return; there is no event for "nothing further happens".
+            time.sleep(2)  # health: allow HX013 -- the settle window IS the behaviour under test
+            assert len(spawned()) == spawns + 1, results  # one wake spawns one child
+            assert len(results) == callers
+            assert all('"result"' in r for r in results.values()), results
     finally:
         async def stop():
             task._shutdown_event.set()
