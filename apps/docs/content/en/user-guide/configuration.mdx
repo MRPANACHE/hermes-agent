@@ -16,6 +16,29 @@ All settings are stored in the `~/.hermes/` directory for easy access.
 Run `hermes setup --portal` — one OAuth gets you a model provider and all four Tool Gateway tools without hand-editing YAML. Portal subscribers also get 10% off token-billed providers. See [Nous Portal](../integrations/nous-portal.md).
 :::
 
+## Kanban hard run limits
+
+`kanban.hard_run_limits` defaults to `false`. When enabled on the claiming
+runtime, admission uses the [shared daily run-hour budget](./features/kanban.md#exact-date-run-hour-budgets)
+for the Europe/Amsterdam calendar day. `kanban.daily_run_hours` sets the
+permanent cap on the dispatcher profile; without it the native default is
+twenty run-hours. There is no per-card five-run stop and no
+supervisor reset requirement. Running workers finish. Explicit `wait_only`
+scheduling receipts distinguish diagnostic work-attempt counts, but all runtime
+still consumes the daily budget. Source-bound native incident/daily-work
+exceptions and `limit_hit` event evidence retain their existing daily-budget
+semantics.
+
+`kanban.daily_run_share_per_assignee` optionally maps assignee/profile names to
+integer percentages from 1 through 99 of that same daily budget, including a
+`kanban.daily_run_hours_overrides` entry for the Amsterdam date. For example,
+`{otto: 25, mara: 15}` reserves smaller admission shares for those profiles.
+Shared-board worker runtime and completed turns in the shared session ledger
+both count; a help turn belongs to its executing profile, not its requesting
+agent. Invalid or missing share entries add no profile-specific limit, but do
+not disable the fleet daily limit. A reached limit refuses new admission without
+interrupting already running work.
+
 See [advanced settings](../reference/advanced-settings.md) for recovery, display, tool and diagnostic defaults.
 
 ## Directory Structure

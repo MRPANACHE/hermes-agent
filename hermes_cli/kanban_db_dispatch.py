@@ -70,6 +70,7 @@ class DispatchResult:
 
     reclaimed: int = 0
     promoted: int = 0
+    awakened: list[str] = field(default_factory=list)
     reconciled_orphans: list[str] = field(default_factory=list)
     """``running`` cards requeued by :func:`reconcile_orphaned_running` (broken
     claim bookkeeping, dead/gone worker)."""
@@ -380,10 +381,15 @@ def _pid_recycled(pid: Optional[int], started_at) -> bool:
 
 
 def _kill_fn(signal_fn) -> Optional[Callable[[int, int], None]]:
-    """``signal_fn`` test hook, else ``os.kill`` when the platform has one."""
+    """Signal the verified worker tree; keep the injected signal hook for tests."""
     if signal_fn is not None:
         return signal_fn
-    return os.kill if hasattr(os, "kill") else None
+    if not hasattr(os, "kill"):
+        return None
+    from hermes_cli import _subprocess_compat as compat
+    def kill(pid, signum):
+        compat.terminate_process_tree(pid, force=signum == getattr(signal, "SIGKILL", object()))
+    return kill
 
 
 def _poll_worker_exit(pid: int, started_at: Optional[int] = None) -> bool:
@@ -462,6 +468,7 @@ def _terminate_reclaimed_worker(
         info["sigkill"] = True
     info["terminated"] = not _worker_alive(pid, started_at)
     return info
+
 
 
 def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
@@ -641,6 +648,11 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # so retries must be measured from the active task_runs row.
         elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never kill
         limit = int(row["max_runtime_seconds"])
+        if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind='budget_continued' LIMIT 1",
+                        (row["id"],)).fetchone():
+            history = _kb.goal_budget_history(conn, row["id"])
+            if history["active_chain"]:
+                elapsed += history["runtime_seconds"]
         if elapsed < limit:
             continue
 
@@ -708,6 +720,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
             )
     return timed_out
+
 
 
 # A running task with no heartbeat for this long is inactive regardless of
@@ -1022,6 +1035,8 @@ class _DeadWorker:
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
         # doesn't show a phantom crash for a quota wall.
+        if self.event_payload.get("infrastructure"):
+            return "interrupted"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -1139,7 +1154,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import apply_attempt_note, end_lost_run, managed_run_exit_code, owner_reclaim_blocked
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1172,12 +1187,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             )
             if cur.rowcount != 1:
                 continue
-            run_id = _kb._end_run(
-                conn, row["id"],
-                outcome=dead.run_outcome, status=dead.run_outcome,
-                error=dead.error_text,
-                metadata=dict(dead.event_payload),
-            )
+            run_id = end_lost_run(conn, row["id"], dead)
             _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
             sweep.exited_hook_payloads.append({
                 "task_id": row["id"],
@@ -1218,6 +1228,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     """
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
+    crash_details = [item for item in crash_details if not item[3].event_payload.get("infrastructure")]
     for _, _, _, dead in crash_details:
         fp = _error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
@@ -1523,11 +1534,15 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
 def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
     """``profile_exists_here``; ``None`` when unimportable and no allowlist is set (callers then trust the assignee).
 
-    With ``kanban.dispatch_profiles`` set (#110995) the predicate also requires the
-    assignee to be listed, fail-closed: a ``default`` card is only claimable by homes that
-    opted in, and a set allowlist whose gate cannot be built claims nothing (#147531)."""
+    When ``kanban.dispatch_profiles`` is set (#110995) the returned predicate
+    additionally requires the assignee to be listed, fail-closed — so a card
+    assigned to ``default`` is only claimable by homes that opted into it.
+    Foreign and parked assignees land in the existing ``skipped_nonspawnable``
+    bucket without a claim or run; default-host markers are ignored as in serving.
+    A configured allowlist whose gate cannot be built claims nothing (#147531).
+    """
     try:
-        from hermes_cli.profiles import normalize_profile_name
+        from hermes_cli.profiles import get_profile_dir, normalize_profile_name, profile_is_parked
         from hermes_cli.profiles_run_elsewhere import profile_exists_here as profile_exists
     except Exception:
         if _dispatch_profile_allowlist(str) is None:
@@ -1535,15 +1550,19 @@ def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
         _kb._log.warning("kanban: hermes_cli.profiles unimportable — claiming no cards", exc_info=True)
         return lambda _name: False
     allowlist = _dispatch_profile_allowlist(normalize_profile_name)
-    if allowlist is None:
-        return profile_exists
 
     def _gated(name: str) -> bool:
         try:
             canon = normalize_profile_name(name)
-        except ValueError:
+            if allowlist is not None and canon not in allowlist:
+                return False
+            if not profile_exists(name):
+                return False
+            # Parkeerintentie geldt vóór claim én voor de wake-up-telemetrie.
+            # Niet cachen: stop/start moet bij de volgende tick werken.
+            return canon == "default" or not profile_is_parked(get_profile_dir(canon))
+        except (OSError, ValueError):
             return False
-        return canon in allowlist and bool(profile_exists(name))
 
     return _gated
 
@@ -1819,6 +1838,7 @@ def dispatch_once(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    admit_new: bool = True,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -1842,6 +1862,7 @@ def dispatch_once(
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
             reconcile_orphans=reconcile_orphans,
+            admit_new=admit_new,
         )
 
     try:
@@ -1883,6 +1904,7 @@ def _dispatch_lane_task(
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
     skip is recorded on ``result``.
     """
+    from hermes_cli.kanban_pr_guard import resolve_guard, record_guard
     task_id = row["id"]
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
     # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
@@ -1912,7 +1934,7 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
-    guard_reason = check_respawn_guard(conn, task_id, lane=lane)
+    guard_reason, pr_evidence = resolve_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
@@ -1923,8 +1945,7 @@ def _dispatch_lane_task(
         # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
-            with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+            record_guard(conn, task_id, guard_reason, pr_evidence)
         return False
 
     def _count_spawn(name: str) -> None:
@@ -1937,8 +1958,12 @@ def _dispatch_lane_task(
         result.spawned.append((task_id, assignee, ""))
         _count_spawn(assignee)
         return True
-    claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
-    claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
+    claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
+    claim_kwargs: dict[str, Any] = {"ttl_seconds": ttl_seconds}
+    claim_kwargs["expect_assignee"] = assignee
+    if pr_evidence is not None and lane == "ready":
+        claim_kwargs["pr_evidence"] = pr_evidence
+    claimed = claim(conn, task_id, **claim_kwargs)
     if claimed is None:
         return False
     try:
@@ -2014,7 +2039,6 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
-    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 
 def _tick_spawn_budget(
@@ -2151,6 +2175,7 @@ def _dispatch_once_locked(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    admit_new: bool = True,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
@@ -2162,6 +2187,11 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    if not admit_new:
+        return result
+    if not dry_run:
+        result.awakened = _kb.wake_scheduled_tasks(conn)
+    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2233,6 +2263,7 @@ def _dispatch_once_locked(
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
     return result
+
 
 
 def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
@@ -2373,9 +2404,9 @@ def _worker_terminal_timeout_env(
 
 
 @contextlib.contextmanager
-def _worker_profile_scope(hermes_home: str):
-    """Bind an assigned profile's whole runtime scope (home, secrets, terminal policy) for one
-    dispatch-side read or spawn-env build.
+def _worker_profile_scope(hermes_home: str, *, bind_home: bool = True):
+    """Bind an assigned profile's runtime scope (secrets + terminal policy, optionally home) for
+    one dispatch-side read or spawn-env build.
 
     The dispatcher runs detached from any turn, so nothing binds a profile for it: ``load_config``,
     the toolset probes' ``get_secret`` reads and ``build_subprocess_env``'s passthrough resolution
@@ -2383,18 +2414,38 @@ def _worker_profile_scope(hermes_home: str):
     previously conditional on ``is_multiplex_active()``, so on a single-profile host a worker for
     profile B was built entirely from the dispatcher's own environment.
 
-    Home, secrets and terminal policy always move together: the spawned child only submits the
-    claim to the assignee's own gateway, which runs the turn (and, if the child starts it, gets
-    the assignee's own secrets from ``served_profile_child_env``).
+    ``bind_home=False`` for the spawn-env build: which variables may cross into a child is the
+    dispatcher's ``terminal.env_passthrough`` policy; only their values come from the assignee's
+    scope. Toolset resolution binds the home and terminal policy as usual.
 
     The secret mapping is never widened: a profile that is not this process's own home gets its own
     ``.env`` + external sources ONLY, while the launch home keeps its established
     env-over-``.env`` precedence (``launch_secret_scope``) so systemd / ``op run`` injection still
     resolves for a standalone dispatcher.
     """
-    from agent.runtime_scope import bind_profile_scope
-    with bind_profile_scope(hermes_home, hydrate_secrets=False):
+    from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
+    from hermes_constants import get_process_hermes_home, reset_hermes_home_override, set_hermes_home_override
+    from terminal_backends.terminal_scope import install_profile_terminal_scope, reset_terminal_scope
+    from tui_gateway.launch_profile_policy import launch_secret_scope, launch_terminal_env
+
+    home = Path(hermes_home)
+    is_launch_home = str(home.resolve()) == str(Path(get_process_hermes_home()).resolve())
+    home_token = secret_token = terminal_token = None
+    try:
+        home_token = set_hermes_home_override(str(home)) if bind_home else None
+        secret_token = set_secret_scope(
+            launch_secret_scope(home) if is_launch_home else build_profile_secret_scope(home),
+            profile_home=None if is_launch_home else str(home))
+        terminal_token = install_profile_terminal_scope(
+            home, env_overlay=launch_terminal_env() if is_launch_home else None) if bind_home else None
         yield
+    finally:
+        if terminal_token is not None:
+            reset_terminal_scope(terminal_token)
+        if secret_token is not None:
+            reset_secret_scope(secret_token)
+        if home_token is not None:
+            reset_hermes_home_override(home_token)
 
 
 def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[str]]:
@@ -2453,9 +2504,9 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
 
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
-    """The profile owner executes; this subprocess only waits for its receipt. ``-P``: cwd is the
-    task workspace, and a Hermes worktree there must not shadow the tree pinned on PYTHONPATH."""
-    return [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
+    """Select the assigned profile's transport before any admission."""
+    from hermes_cli.kanban_worker_transport import worker_argv
+    return worker_argv(task, profile_arg, hermes_home)
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
@@ -2515,7 +2566,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     profile_arg = normalize_profile_name(task.assignee)
 
     from agent.secret_scope import is_multiplex_active
-    from hermes_cli.kanban_worker_env import worker_client_env
+    from hermes_cli.kanban_worker_env import scrub_worker_context, worker_client_env
     from terminal_backends.local import _is_routed_home, build_subprocess_env
 
     try:
@@ -2525,6 +2576,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         # HERMES_PROFILE (set below) instead.
         profile_home = None
 
+    worker_config = _kb._resolve_worker_config(profile_home)
+    direct_command = worker_config is not None
+
     # Scrub for a ROUTED home, not only under multiplex: the authority test is "does this worker act
     # for another profile", exactly as served_profile_child_env decides it (terminal_backends/local.py).
     # Gating on the gateway-wide flag left B's worker inheriting the dispatcher's own OPENAI_API_KEY and
@@ -2532,22 +2586,24 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     routed = bool(profile_home) and _is_routed_home(profile_home)
     # build_subprocess_env's secret scrub resolves terminal.env_passthrough vars through get_secret(),
     # which without a bound scope reads the LAUNCH profile's ambient environment for a worker spawned
-    # on B's behalf (and raises under multiplex) — so bind B's whole scope around the build.
-    with (_worker_profile_scope(profile_home) if profile_home
-          else contextlib.nullcontext()):
-        env = build_subprocess_env(
-            scrub_secrets=is_multiplex_active() or routed,
-            inherit_profile_home=True,
-        )
+    # on B's behalf (and raises under multiplex) — so bind B's secret scope around the build.
+    if direct_command:
+        from terminal_backends.local import hermes_subprocess_env
+        env = hermes_subprocess_env(inherit_credentials=False)
+    else:
+        with (_worker_profile_scope(profile_home, bind_home=False) if profile_home
+              else contextlib.nullcontext()):
+            env = build_subprocess_env(
+                scrub_secrets=is_multiplex_active() or routed,
+                inherit_profile_home=True,
+            )
     # For another profile, host plumbing only: a gateway the client cold-starts gets this env plus the
     # assignee's secrets, which replace values but never remove one (kanban_worker_env).
     if routed:
         env = worker_client_env(env, profile_home)
     # The dispatcher is detached from every conversation; its worker must never
-    # inherit routing mirrored by a previous gateway turn.
-    from gateway.session_context import _VAR_MAP
-    for key in _VAR_MAP:
-        env.pop(key, None)
+    # inherit routing or stale direct-command state from a previous gateway turn.
+    scrub_worker_context(env, direct_command=direct_command)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml:
     # without it the child's get_hermes_home() falls back to the DEFAULT
@@ -2557,6 +2613,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         env["HERMES_HOME"] = profile_home
     if task.tenant:
         env["HERMES_TENANT"] = task.tenant
+    if direct_command:
+        env["HERMES_KANBAN_TASK_ID"] = task.id
     env["HERMES_KANBAN_TASK"] = task.id
     env["HERMES_KANBAN_WORKSPACE"] = workspace
     # Tag the session `kanban` so session-browsing surfaces filter it out by
@@ -2607,12 +2665,21 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     env.pop(DELEGATED_CHILD_ENV_MARKER, None)
     env.pop("HERMES_TUI", None)
 
-    cmd = _worker_argv(task, profile_arg, env.get("HERMES_HOME"))
-    # The worker is `-m hermes_cli.kanban_worker_client` with no console-script bootstrap, and the scrub
-    # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
-    # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
-    from cron.scheduler_worker_env import anchor_pythonpath, pin_hermes_tree_on_pythonpath
-    env = anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
+    if direct_command:
+        ignored = [name for name in ("skills", "model_override", "provider_override", "reasoning_effort", "goal_mode")
+                   if getattr(task, name)]
+        if ignored:
+            _kb._log.warning("kanban worker: task %s runs a direct command; agent-only settings ignored: %s",
+                             task.id, ", ".join(ignored))
+        env["HERMES_KANBAN_WORKER_COMMAND"] = _kb._json_or_null(list(worker_config.command))
+        env[_kb._WORKER_COMPLETION_MODE_ENV] = worker_config.completion_mode
+        cmd = [sys.executable, "-P", "-m", "hermes_cli.kanban_command_worker"]
+        root = project_root_str()
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([root, *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]))
+    else:
+        cmd = _worker_argv(task, profile_arg, env.get("HERMES_HOME"))
+    from hermes_cli.kanban_worker_transport import pin_worker_tree
+    env = pin_worker_tree(env, cmd)
     # A worker spawned by a managed systemd gateway must leave the gateway's cgroup before startup, or
     # restarting the service kills it mid-handoff. Assignee's scope: its .env may lower the memory limit.
     with (_worker_profile_scope(profile_home) if profile_home else contextlib.nullcontext()):
@@ -2642,6 +2709,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     if _kb._IS_WINDOWS:
         _live_worker_procs[proc.pid] = proc
     return proc.pid
+
 
 
 # ---------------------------------------------------------------------------
@@ -2698,13 +2766,84 @@ def run_daemon(
         stop_event.wait(timeout=interval)
 
 
-# Late-bound origin namespace (see module docstring); imported LAST so this
-# module is fully populated before ``kanban_db`` imports from it.
+def check_respawn_guard(
+    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
+    pr_states: Optional[dict[str, str]] = None,
+) -> Optional[str]:
+    """Moved respawn checks plus dispatch-local cooldown, budget and PR admission rules."""
+    rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
+    latest_run = conn.execute(
+        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL ORDER BY ended_at DESC, id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    infrastructure = (latest_run is not None
+                      and latest_run["outcome"] in {"spawn_failed", "interrupted"}
+                      and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
+    ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
+    if rl_cooldown > 0 and ended_at is not None and (int(time.time()) - ended_at) < rl_cooldown:
+        return "infrastructure_cooldown"
+
+    reason = _respawn_guard.check_respawn_guard(conn, task_id, lane=lane)
+    if reason not in (None, "active_pr"):
+        return reason
+
+    task = _kb.get_task(conn, task_id)
+    if task and task.max_runtime_seconds is not None and conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='budget_continued' LIMIT 1", (task_id,)).fetchone():
+        history = _kb.goal_budget_history(conn, task_id)
+        if history["active_chain"] and history["runtime_seconds"] >= task.max_runtime_seconds:
+            return "budget_runtime_limit_reached: explicit operator action required"
+    if reason is None:
+        return None
+
+    from hermes_cli.kanban_pr_guard import pr_comments
+    now = int(time.time())
+    pr_times = [t for t, comment in pr_comments(conn, task_id, now)
+                if any((pr_states or {}).get(url) not in {"MERGED", "CLOSED"}
+                       for url in _respawn_guard._RESPAWN_GUARD_PR_URL_RE.findall(
+                           _kb._lossy_text(comment["body"]) or ""))
+                and not _kb._initial_parent_pr_reference(conn, task_id, comment)]
+    if not pr_times:
+        return None
+    if any(_respawn_guard._is_handoff_event(event["kind"], event["payload"])
+           for _, event in _respawn_guard._rows_since(
+               conn, "task_events", task_id, max(pr_times),
+               "AND kind IN ('assigned', 'changes_requested', 'review_reopened')",
+               cols=", kind, payload", strict=True)):
+        return None
+    rework = conn.execute(
+        "SELECT 1 FROM task_runs r JOIN task_events e "
+        "ON e.task_id = r.task_id AND e.run_id = r.id "
+        "JOIN tasks t ON t.id = r.task_id "
+        "WHERE r.task_id = ? AND r.id = "
+        "(SELECT MAX(id) FROM task_runs WHERE task_id = ?) "
+        "AND r.outcome = 'changes_requested' "
+        "AND e.kind = 'changes_requested' AND json_valid(e.payload) "
+        "AND json_extract(e.payload, '$.status') IN ('ready', 'todo') "
+        "AND json_extract(e.payload, '$.implementer') = t.assignee "
+        "AND t.status = 'ready' AND t.current_run_id IS NULL LIMIT 1",
+        (task_id, task_id),
+    ).fetchone()
+    if rework:
+        return None
+    last_comment = conn.execute(
+        "SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind = 'commented'",
+        (task_id,),
+    ).fetchone()
+    if last_comment and last_comment["id"] is not None and conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'unblocked' AND id > ? LIMIT 1",
+            (task_id, last_comment["id"]),
+    ).fetchone():
+        return None
+    if _kb.ready_resume_admitted(conn, task_id):
+        return None
+    return "active_pr"
+
+
+# Late-bound origin namespace; bind only after every public function exists.
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
-# Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
-# ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
-# keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests.
-from hermes_cli.kanban_db_respawn_guard import check_respawn_guard
+from hermes_cli import kanban_db_respawn_guard as _respawn_guard

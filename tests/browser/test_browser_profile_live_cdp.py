@@ -109,6 +109,7 @@ cat "$latch"
     monkeypatch.setattr(bu_cli, "_driven_daemons", {})
     monkeypatch.setattr(bu_cli, "_attach_vault_supervisor", lambda env, task_id: None)
     monkeypatch.setattr(bs_cdp, "resolve_cdp_override", lambda url: url)
+    monkeypatch.setattr(bu_cli, "_may_stop", lambda daemon, switching: True)  # the fake harness publishes no daemon to identify
 
     def drive(home, url=None):
         with _profile_runtime_scope(home, hydrate_secrets=False):

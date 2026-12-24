@@ -576,7 +576,7 @@ def test_an_admitted_identity_is_never_gated_again(owner, monkeypatch):
             loop, legacy = asyncio.get_running_loop(), []
 
             class Connection:
-                async def rpc(self, method, **params):
+                async def rpc(self, method, *, _timeout=None, **params):
                     hidden = [m.rename(m.with_suffix('.hidden')) for m in
                               (owner.home / 'cron' / 'admissions').glob('*.pregate')] if legacy[:1] in (['remote'], ['stale']) else []
                     if legacy == ['stale']:  # a leftover marker in the remote owner's own home

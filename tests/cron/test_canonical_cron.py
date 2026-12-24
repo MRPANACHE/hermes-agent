@@ -11,7 +11,7 @@ def test_agent_cron_is_transport_only_and_refuses_without_owner(monkeypatch):
     calls = []
 
     @asynccontextmanager
-    async def unavailable():
+    async def unavailable(*, wait_for_drain=False):
         calls.append('connect')
         raise gateway_client.GatewayClientError('owner_unavailable')
         yield
@@ -70,7 +70,7 @@ def test_lost_cron_ack_retains_identity_instead_of_reporting_failure(tmp_path, m
             raise gateway_client.GatewayClientError('Gateway disconnected')
 
     @asynccontextmanager
-    async def connected():
+    async def connected(*, wait_for_drain=False):
         yield Peer()
 
     monkeypatch.setattr(gateway_client, 'connect_gateway', connected)
@@ -79,3 +79,28 @@ def test_lost_cron_ack_retains_identity_instead_of_reporting_failure(tmp_path, m
     records = list((get_hermes_home() / 'cron' / 'admissions').glob('*.json'))
     assert len(records) == 1
     assert json.loads(records[0].read_text())['params']['request_id'] == 'fire'
+
+
+def test_remote_cron_submit_budget_covers_a_long_owner_state_db_write(monkeypatch):
+    from cron.scheduler_authority import run_canonical_job
+    from hermes_cli import gateway_client
+
+    calls = []
+
+    class Peer:
+        async def rpc(self, method, *, _timeout=None, **params):
+            calls.append((method, _timeout))
+            if method == 'cron.submit':
+                return {'session_id': 'owner-session', 'admission_id': 'admission'}
+            assert method == 'cron.status'
+            return {'status': 'terminal', 'result': [True, 'document', 'answer', None]}
+
+    @asynccontextmanager
+    async def connected(*, wait_for_drain=False):
+        yield Peer()
+
+    monkeypatch.setattr(gateway_client, 'connect_gateway', connected)
+    result = run_canonical_job({'id': 'job'}, execution_id='fire')
+
+    assert result == (True, 'document', 'answer', None)
+    assert calls == [('cron.submit', 240), ('cron.status', None)]

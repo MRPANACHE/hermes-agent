@@ -46,6 +46,7 @@ def test_sessiondb_init_preserves_multiplex_profile_context(owner_run, tmp_path)
 
     owner, job, execution_id, agent_cls = owner_run
     profile_home = tmp_path / "profiles" / "jobsearch"
+    profile_home.mkdir(parents=True)
     owner.persistence.scope = profile_scope(home=profile_home)
     observed = []
 

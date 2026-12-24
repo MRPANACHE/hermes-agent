@@ -10,6 +10,9 @@ class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
 
 
+CRON_SUBMIT_RPC_TIMEOUT_S = 240
+
+
 def job_executes_in_gateway(job: dict) -> bool:
     """Whether *job*'s work runs inside the gateway process via ``run_canonical_job``.
 
@@ -176,9 +179,12 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
+        async with connect_gateway(wait_for_drain=True) as client:
             async def call(op, data):
-                return await client.rpc('cron.' + op, **data)
+                return await client.rpc(
+                    'cron.' + op,
+                    _timeout=CRON_SUBMIT_RPC_TIMEOUT_S if op == 'submit' else None,
+                    **data)
             if pregate is not None and not attempted and booked is None:
                 # Negotiated on the connection that will receive the submission: an owner that does
                 # not affirm it reads forwarded output would run the gates again, so it gets none.
