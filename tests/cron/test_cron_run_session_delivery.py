@@ -22,7 +22,7 @@ def _peer(monkeypatch, call):
             return call(method, params)
 
     @asynccontextmanager
-    async def connected():
+    async def connected(**_):
         yield Peer()
     monkeypatch.setattr(gateway_client, 'connect_gateway', connected)
 

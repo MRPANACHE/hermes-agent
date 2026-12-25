@@ -227,12 +227,33 @@ def escape_literal_hash_prefixes(text: str) -> str:
 
 # Rich-message regions whose internal newlines must stay bare (Telegram renders them natively):
 # fenced code blocks OR GFM pipe-table blocks (header row, delimiter row, data rows).
-_RICH_PROTECTED_REGION_RE = re.compile(
-    r'(?:```[^\n]*\n[\s\S]*?```)'                       # fenced code block
-    r'|(?:^[^\n]*\|[^\n]*\n'                            # table header row (has a pipe)
+_RICH_TABLE_BLOCK = (
+    r'(?:^[^\n]*\|[^\n]*\n'                            # table header row (has a pipe)
     r'[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*'  # delimiter
-    r'(?:\n[^\n]*\|[^\n]*)*)',                          # data rows (newline-led, trailing \n left for prose)
-    re.MULTILINE)
+    r'(?:\n[^\n]*\|[^\n]*)*)')                          # data rows (newline-led, trailing \n left for prose)
+_RICH_TABLE_BLOCK_RE = re.compile(_RICH_TABLE_BLOCK, re.MULTILINE)
+_RICH_PROTECTED_REGION_RE = re.compile(
+    r'(?:```[^\n]*\n[\s\S]*?```)|' + _RICH_TABLE_BLOCK, re.MULTILINE)  # fenced code block, or table
+
+
+def _iter_rich_protected_regions(text: str):
+    """The matches of ``_RICH_PROTECTED_REGION_RE.finditer(text)``, without its rescans.
+
+    An opening ``` only matches with another ``` on a later line. Past the last place where that
+    holds the plain pattern still walks to the line end from every backtick (quadratic on a long
+    line of unclosed runs), so from there only tables are searched.
+    """
+    last_opener = text.rfind("\n", 0, max(text.rfind("```"), 0)) - 3
+    pos, opener = 0, -1
+    while True:
+        if opener < pos:
+            opener = text.find("```", pos)
+            opener = len(text) if opener < 0 else opener
+        pattern = _RICH_PROTECTED_REGION_RE if opener <= last_opener else _RICH_TABLE_BLOCK_RE
+        if (match := pattern.search(text, pos)) is None:
+            return
+        yield match
+        pos = match.end()
 
 
 # CommonMark lets an ordered list interrupt a paragraph only when it starts at 1, so a numbered
@@ -290,7 +311,7 @@ def rich_normalize_linebreaks(text: str) -> str:
         return text
     out: list[str] = []
     pos = 0
-    for m in _RICH_PROTECTED_REGION_RE.finditer(text):
+    for m in _iter_rich_protected_regions(text):
         out.append(re.sub(r'(?<!\n)\n(?!\n)', '  \n', _rich_separate_ordered_lists(text[pos:m.start()])))
         out.append(m.group(0))  # protected region kept verbatim
         pos = m.end()

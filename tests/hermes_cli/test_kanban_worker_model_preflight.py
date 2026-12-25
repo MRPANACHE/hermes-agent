@@ -453,17 +453,28 @@ def test_a_403_deferral_tied_with_a_reclaim_still_spawns_once_the_plane_is_back(
         assert [s[0] for s in result.spawned] == [task_id]
 
 
-def test_an_unreadable_profile_config_is_left_to_the_owner_not_refused(dispatch_profile, monkeypatch):
-    """Broken YAML with no last-good copy must not read as an empty config: with a managed overlay naming
-    a public custom route, that would be refused as "No model configured" and spend the retry budget."""
-    from hermes_cli import managed_scope
+def test_an_unreadable_profile_config_defers_without_spending_attempts(dispatch_profile, monkeypatch):
+    """Broken YAML must not be read as an empty config or select an unknown worker route."""
+    from hermes_cli import kanban_db, kanban_db_dispatch, managed_scope
+    from hermes_cli.kanban_db_connect import connect_closing
 
     profile, spawned = dispatch_profile
     route = {"provider": "custom", "base_url": "https://llm.example.test/v1"}
     monkeypatch.setattr(managed_scope, "apply_managed_overlay", lambda config: {**config, "model": dict(route)})
-    task_id, result, row, _, _ = _dispatch(profile, "model: [unclosed\n")
-    assert len(spawned) == 1 and result.spawned[0][0] == task_id
-    assert row.consecutive_failures == 0
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+    task_id, result, row, _, runs = _dispatch(profile, "model: [unclosed\n")
+    assert not spawned and not result.spawned
+    assert row is not None and (row.status, row.consecutive_failures) == ("ready", 0)
+    assert runs[-1].outcome == "spawn_failed" and (runs[-1].metadata or {}).get("infrastructure") is True
+    assert "refusing to fall back to the native agent" in (row.last_failure_error or "")
+
+    (profile / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+    route["default"] = "restored-model"
+    with connect_closing(board="work") as conn:
+        result = kanban_db_dispatch.dispatch_once(conn, board="work")
+        assert [entry[0] for entry in result.spawned] == [task_id]
+        resumed = kanban_db.get_task(conn, task_id)
+        assert resumed is not None and resumed.status == "running"
 
 
 def test_a_refusal_names_the_unblock_that_re_runs_a_blocked_card(dispatch_profile):

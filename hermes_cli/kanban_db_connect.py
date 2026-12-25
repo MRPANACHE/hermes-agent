@@ -51,6 +51,20 @@ _INIT_LOCK_TIMEOUT_SECONDS = 10.0
 _INIT_LOCK_POLL_SECONDS = 0.05
 
 
+def _lossy_text(value: Any) -> Any:
+    """``bytes`` -> ``str`` with U+FFFD for undecodable sequences; anything else passes through.
+
+    Installed as every board connection's ``text_factory`` (a TEXT cell holding
+    invalid UTF-8 otherwise aborts the whole ``fetchall`` with "Could not decode
+    to UTF-8") and applied to BLOB-typed cells in the ``from_row`` constructors
+    (task, comment, event, run), so one
+    corrupt row degrades to replacement characters instead of taking the board
+    listing down."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def _resolve_busy_timeout_ms() -> int:
     """Return the SQLite busy timeout for Kanban connections. Kanban is the
     shared cross-profile dispatch bus, so worker stampedes are expected; a
@@ -938,6 +952,12 @@ def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _index_sql(conn: sqlite3.Connection, index: str) -> Optional[str]:
+    """The stored ``CREATE INDEX`` statement, or ``None`` when the index does not exist."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (index,)).fetchone()
+    return row[0] if row else None
+
+
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     return conn.execute(
         f"SELECT name FROM sqlite_master WHERE type='table' AND name='{table}'"
@@ -1024,6 +1044,20 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE task_events SET kind = ? WHERE kind = ?", (new, old))
 
     _rebuild_drifted_tables(conn)
+    from hermes_cli.kanban_db import _dedupe_active_idempotency_keys, _IDEMPOTENCY_KEY_SQL_EXPR
+    idempotency_index_sql = (
+        f"CREATE UNIQUE INDEX idx_tasks_idempotency ON tasks({_IDEMPOTENCY_KEY_SQL_EXPR}) "
+        f"WHERE idempotency_key IS NOT NULL AND {_IDEMPOTENCY_KEY_SQL_EXPR} != '' "
+        "AND status != 'archived'"
+    )
+    # Rebuild only a drifted index. Any DDL bumps the schema cookie, which every other
+    # process reads as "migrated externally" and answers with its own full re-init.
+    if "status" in cols and _index_sql(conn, "idx_tasks_idempotency") != idempotency_index_sql:
+        with write_txn(conn, allow_nested=True):
+            _dedupe_active_idempotency_keys(conn)
+            conn.execute("DROP INDEX IF EXISTS idx_tasks_idempotency")
+            conn.execute(idempotency_index_sql)
+
     # Build after the legacy event-table rebuild so upgrades keep this index too.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_events_non_heartbeat "
                  "ON task_events(task_id, id) WHERE kind != 'heartbeat'")

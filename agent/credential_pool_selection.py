@@ -289,9 +289,9 @@ class CredentialPoolSelectionMixin:
         the usage endpoint answers 401 -> None -> cooldown kept. The rotation spends a single-use refresh token, so
         it is deferred to ``_refresh_cooling_codex_grant`` outside the pool lock, never POSTed here.
         """
-        from hermes_cli.auth_codex import _codex_probe_refresh_due
+        from hermes_cli.auth_codex import _codex_pool_route_base_url, _codex_probe_refresh_due
         return self._codex_quota_probe_eligible(entry) and _codex_probe_refresh_due(
-            entry.access_token, entry.refresh_token)
+            entry.access_token, entry.refresh_token, base_url=_codex_pool_route_base_url(entry.base_url))
 
     def _codex_quota_restored_upstream(
         self, entry: PooledCredential, pending: Optional[list[PooledCredential]] = None,
@@ -325,22 +325,25 @@ class CredentialPoolSelectionMixin:
         """
         from agent.credential_pool import STATUS_EXHAUSTED
         from hermes_cli import auth as auth_mod
-        from hermes_cli.auth_codex import _codex_probe_refresh_due, _mark_adopted_codex_retry
+        from hermes_cli.auth_codex import _codex_pool_route_base_url, _codex_probe_refresh_due, _mark_adopted_codex_retry
         try:
             with self._refresh_locked(self._single_use_refresh_lock_timeout()):
                 synced = self._sync_entry_from_pool_store(self._sync_entry_from_auth_store(entry))
                 adopted = (synced.access_token, synced.refresh_token) != (entry.access_token, entry.refresh_token)
                 if adopted and synced.last_status == STATUS_EXHAUSTED:
-                    _mark_adopted_codex_retry(synced.access_token or "")
+                    _mark_adopted_codex_retry(
+                        synced.access_token or "", base_url=_codex_pool_route_base_url(synced.base_url))
                     return
+                base_url = _codex_pool_route_base_url(synced.base_url)
                 if synced.last_status != STATUS_EXHAUSTED or not _codex_probe_refresh_due(
-                        synced.access_token, synced.refresh_token):
+                        synced.access_token, synced.refresh_token, base_url=base_url):
                     return  # a peer rotated (or lifted) it, or the throttle holds
                 if not self._store_can_save_rotation(synced):
                     return  # never spend a single-use token the owning store can't save (#162931)
 
                 def post() -> Optional[PooledCredential]:
-                    fresh = auth_mod._refresh_expired_codex_probe_token(synced.access_token, synced.refresh_token)
+                    fresh = auth_mod._refresh_expired_codex_probe_token(
+                        synced.access_token, synced.refresh_token, base_url=base_url)
                     return replace(synced, access_token=fresh["access_token"], refresh_token=fresh["refresh_token"],
                                    last_refresh=fresh.get("last_refresh") or synced.last_refresh) if fresh else None
                 rotated = self._post_outside_pool_lock(synced, post, clear_status=False)

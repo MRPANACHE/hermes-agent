@@ -13,7 +13,7 @@ from sqlite_support import read_only_db_uri
 
 from hermes_cli.backup_restore import _is_store_file
 from hermes_cli.backup_sqlite import _close_quietly
-from hermes_cli.sqlite_safe_read import connect_tracked, read_header_bytes_preopen
+from hermes_cli.sqlite_safe_read import UntrackableConnectionError, connect_tracked, read_header_bytes_preopen
 
 
 def _query_ro_sqlite(path: Path, fn):
@@ -22,7 +22,7 @@ def _query_ro_sqlite(path: Path, fn):
     try:
         conn = connect_tracked(read_only_db_uri(path), uri=True, timeout=1.0, tracking_path=path)
         return fn(conn), None
-    except Exception as exc:
+    except (OSError, sqlite3.Error, UntrackableConnectionError) as exc:
         return None, exc
     finally:
         _close_quietly(conn)

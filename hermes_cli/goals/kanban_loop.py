@@ -37,6 +37,7 @@ KANBAN_GOAL_FINALIZE_TEMPLATE = (
 # Worker-driven terminal task statuses → loop outcome. The card's own acceptance criteria are the
 # goal; the worker already has the full task body, so these outcomes stop the loop cleanly.
 _KANBAN_TERMINAL_STATUSES = {
+    "scheduled": ("scheduled_by_worker", "worker scheduled the task", "task {task_id} scheduled by worker after {turns} turn(s)"),
     "done": ("completed_by_worker", "worker completed the task", "task {task_id} completed by worker after {turns} turn(s)"),
     "blocked": ("blocked_by_worker", "worker blocked the task", "task {task_id} blocked by worker after {turns} turn(s)"),
     # kanban_request_review is a legitimate terminator: implementation done, awaiting a reviewer.
@@ -55,6 +56,8 @@ def run_kanban_goal_loop(
     max_turns: int = DEFAULT_MAX_TURNS,
     first_response: str = "",
     log=None,
+    judge_unavailable_fn=None,
+    budget_block_fn=None,
 ) -> dict[str, Any]:
     """Drive a kanban worker through a Ralph-style goal loop.
 
@@ -108,13 +111,22 @@ def run_kanban_goal_loop(
         from agent.portal_tags import get_affinity_scope, reset_affinity_scope, set_affinity_scope
         affinity_token = None if get_affinity_scope() else set_affinity_scope(f"kanban:{task_id}")
         try:
-            verdict, reason, _parse_failed, _wait, _transport_failed = judge_goal(goal_text, last_response)
+            verdict, reason, _parse_failed, _wait, _transport_failed = judge_goal(goal_text, last_response, exact_goal=True)
         finally:
             if affinity_token is not None:
                 reset_affinity_scope(affinity_token)
         if _transport_failed:
-            _log(f"kanban goal loop: judge transport failed on turn {turns_used}; stopping")
-            return _result("stopped", "judge transport failure")
+            _log(f"kanban goal loop: judge unavailable on turn {turns_used}; retaining goal and work")
+            unavailable_reason = (
+                "Goal judge unavailable; work and original goal retained. "
+                "Resume through existing owner route after provider recovery. " + reason
+            )
+            try:
+                (judge_unavailable_fn or block_fn)(unavailable_reason)
+            except Exception as exc:
+                _log(f"kanban goal loop: could not retain judge block ({exc}); stopping")
+                return _result("stopped", "judge unavailable block failed")
+            return _result("blocked_judge_unavailable", unavailable_reason)
         if verdict == "wait":
             verdict = "continue"
         _log(f"kanban goal loop: turn {turns_used}/{max_turns} verdict={verdict} reason={_truncate(reason, 120)}")
@@ -134,7 +146,7 @@ def run_kanban_goal_loop(
                     f"Goal-mode worker's output looked complete but it never "
                     f"called kanban_complete after a finalize nudge ({reason})."
                 )
-                return _result("blocked_budget", "judged done, never finalized")
+                return _result("blocked_by_worker", "judged done, never finalized")
             prompt = KANBAN_GOAL_FINALIZE_TEMPLATE.format(reason=_truncate(reason, 400))
             nudged_to_finalize = True
         else:
@@ -143,11 +155,19 @@ def run_kanban_goal_loop(
         # Budget check BEFORE spending another turn.
         if turns_used >= max_turns:
             _log(f"kanban goal loop: task {task_id} exhausted {turns_used}/{max_turns} turns; blocking")
-            _block(
+            budget_reason = (
                 f"Goal-mode worker exhausted its turn budget "
                 f"({turns_used}/{max_turns}) without completing the task. "
                 f"Last judge verdict: {_truncate(reason, 300)}"
             )
+            try:
+                if budget_block_fn is not None:
+                    budget_block_fn(budget_reason, turns_used=turns_used, last_response=last_response)
+                else:
+                    _block(budget_reason)
+            except Exception as exc:
+                _log(f"kanban goal loop: budget block failed ({exc}); stopping")
+                return _result("stopped", "budget block failed")
             return _result("blocked_budget", "turn budget exhausted")
 
         try:

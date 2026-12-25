@@ -287,7 +287,9 @@ def start(tmp_path, monkeypatch):
 
     def _start(exe: str, seconds: float) -> subprocess.Popen:
         if not (folder / exe).exists():
-            shutil.copy(shutil.which("sleep") or "/bin/sleep", folder / exe)
+            # Ubuntu 25.10+ ships a multicall coreutils that refuses to run under another name;
+            # GNU sleep stays available there as ``gnusleep``.
+            shutil.copy(shutil.which("gnusleep") or shutil.which("sleep") or "/bin/sleep", folder / exe)
         procs.append(subprocess.Popen([str(folder / exe), str(seconds)], stdin=subprocess.DEVNULL))
         return procs[-1]
 

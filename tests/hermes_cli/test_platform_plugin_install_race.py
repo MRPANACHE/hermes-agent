@@ -249,11 +249,26 @@ def test_catalog_platform_credentials_install_a_default_entry_and_point_to_any_o
     assert not any("chatthree" in line for line in said)
 
 
-def test_a_catalog_platform_whose_credentials_another_platform_serves_is_not_reported(tmp_path, monkeypatch):
-    """The real catalog's community ``hermes-tag`` requires ``FEISHU_APP_ID``/``FEISHU_APP_SECRET``, which the
-    Feishu platform plugin this home has also requires: those credentials are served, so a working Feishu
-    user is not told on every start that 'hermes-tag' is missing. A platform nothing serves still is."""
+@pytest.fixture
+def platform_catalog(tmp_path, monkeypatch):
+    """Exercise the real on-disk loader without depending on published catalog entries."""
     import hermes_cli.plugin_catalog as catalog
+
+    directory = tmp_path / "catalog"
+    directory.mkdir()
+    for name, env in (
+        ("hermes-tag", ["FEISHU_APP_ID", "FEISHU_APP_SECRET"]),
+        ("fluxer-platform", ["FLUXER_BOT_TOKEN"]),
+    ):
+        entry = {"name": name, "repo": f"https://example.invalid/{name}", "sha": "a" * 40,
+                 "category": "platform", "capabilities": {"requires_env": env}}
+        (directory / f"{name}.yaml").write_text(json.dumps(entry), encoding="utf-8")
+    monkeypatch.setattr(catalog, "get_catalog_dir", lambda: directory)
+    return catalog
+
+
+def test_a_catalog_platform_whose_credentials_another_platform_serves_is_not_reported(tmp_path, monkeypatch, platform_catalog):
+    """A configured Feishu alternative is not pending while Feishu serves its credentials."""
     from hermes_cli import catalog_platforms
 
     home = tmp_path / "home"
@@ -262,9 +277,9 @@ def test_a_catalog_platform_whose_credentials_another_platform_serves_is_not_rep
     for name in ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "FLUXER_BOT_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(catalog, "fetch_live_catalog", lambda **kwargs: None)
-    names = {entry.name for entry in catalog.load_catalog()}
-    assert {"hermes-tag", "fluxer-platform"} <= names  # the real in-tree catalog file
+    monkeypatch.setattr(platform_catalog, "fetch_live_catalog", lambda **kwargs: None)
+    names = {entry.name for entry in platform_catalog.load_catalog()}
+    assert names == {"hermes-tag", "fluxer-platform"}
 
     pending = {entry.name for entry in catalog_platforms.pending_entries(home)}
 
@@ -347,11 +362,10 @@ def test_a_gateway_start_waits_one_bounded_budget_for_another_installer(standin,
 
 
 @pytest.mark.parametrize("gate", ["env", "config"])
-def test_catalog_platforms_makes_no_network_fetch_when_lazy_installs_off(tmp_path, monkeypatch, gate):
+def test_catalog_platforms_makes_no_network_fetch_when_lazy_installs_off(tmp_path, monkeypatch, platform_catalog, gate):
     """Gateway start runs ``catalog_platforms.recover_in`` on every profile: when lazy installs are
     disabled (``HERMES_DISABLE_LAZY_INSTALLS=1`` or ``security.allow_lazy_installs: false``), neither
     ``pending_entries`` nor ``recover_in`` may fetch the live catalog over the network."""
-    import hermes_cli.plugin_catalog as catalog
     from hermes_cli import catalog_platforms
 
     home = tmp_path / "home"
@@ -369,7 +383,7 @@ def test_catalog_platforms_makes_no_network_fetch_when_lazy_installs_off(tmp_pat
     def _forbid_fetch(**kwargs):
         raise AssertionError("fetch_live_catalog must not be called when lazy installs are off")
 
-    monkeypatch.setattr(catalog, "fetch_live_catalog", _forbid_fetch)
+    monkeypatch.setattr(platform_catalog, "fetch_live_catalog", _forbid_fetch)
 
     pending = [entry.name for entry in catalog_platforms.pending_entries(home)]
     assert "fluxer-platform" in pending

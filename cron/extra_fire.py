@@ -57,14 +57,15 @@ _SLOT_FIELDS = ("next_run_at", "pending_slot", RESTORE_KEY)
 _SCHEDULE_FIELDS = (*_SLOT_FIELDS, "schedule", "timezone", "enabled", "state", "manual_run_at")
 
 
-def claim_slot(job: dict[str, Any], now: datetime, manual_fire: bool, *, save_manual_undo: bool) -> Optional[dict[str, Any]]:
+def claim_slot(job: dict[str, Any], now: datetime, manual_fire: bool, *, save_manual_undo: bool,
+               advance_schedule: bool = True) -> Optional[dict[str, Any]]:
     from cron.jobs import compute_next_run
 
     undo = {key: job[key] for key in _SLOT_FIELDS if key in job} if save_manual_undo else None
     job.pop("pending_slot", None)
     if slot := pending_slot(job, now, manual_fire):
         stamp_claim(job, slot)
-    elif job.get("schedule", {}).get("kind") in {"cron", "interval"}:
+    elif advance_schedule and job.get("schedule", {}).get("kind") in {"cron", "interval"}:
         nxt = compute_next_run(job["schedule"], now.isoformat(), timezone=job.get("timezone"))
         if nxt:
             job["next_run_at"] = nxt
