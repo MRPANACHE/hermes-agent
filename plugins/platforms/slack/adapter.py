@@ -50,7 +50,8 @@ from gateway.platforms._shared import (
 )
 from gateway.platforms.base_log_safety import safe_url_for_log
 from gateway.platforms.helpers import (
-    MessageDeduplicator, authorization_ready, clarify_text_with_choices, inline_document_text, skipped_attachment_notice)
+    TABLE_SEPARATOR_RE as _TABLE_SEPARATOR_RE, MessageDeduplicator, authorization_ready, clarify_text_with_choices,
+    inline_document_text, skipped_attachment_notice)
 from plugins.platforms.slack.adapter_config_readers import (
     _extra_or_env_channel_set_getter, _extra_or_env_flag_getter)
 from gateway.platforms.base import (
@@ -186,8 +187,6 @@ _THREAD_ROOT_IMAGE_MAX = 4
 
 # GFM tables: Slack mrkdwn shows pipe tables as literal pipes, so they are wrapped in ```
 # fences (monospace) and cells padded to per-column display width (CJK-wide aware).
-
-_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*){1,}\|?\s*$")
 
 
 def _is_table_row(line: str) -> bool:

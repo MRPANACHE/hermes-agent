@@ -227,9 +227,10 @@ def escape_literal_hash_prefixes(text: str) -> str:
 
 # Rich-message regions whose internal newlines must stay bare (Telegram renders them natively):
 # fenced code blocks OR GFM pipe-table blocks (header row, delimiter row, data rows).
+# Linear on long lines: the header splits at its first pipe only, and no two whitespace runs touch.
 _RICH_TABLE_BLOCK = (
-    r'(?:^[^\n]*\|[^\n]*\n'                            # table header row (has a pipe)
-    r'[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*'  # delimiter
+    r'(?:^[^\n|]*\|[^\n]*\n'                           # table header row (has a pipe)
+    r'[ \t]*(?:\|[ \t]*)?:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+(?:\|[ \t]*)?'  # delimiter
     r'(?:\n[^\n]*\|[^\n]*)*)')                          # data rows (newline-led, trailing \n left for prose)
 _RICH_TABLE_BLOCK_RE = re.compile(_RICH_TABLE_BLOCK, re.MULTILINE)
 _RICH_PROTECTED_REGION_RE = re.compile(
