@@ -275,25 +275,19 @@ def _refused_owner_verdict(exc: PermissionError) -> GatewayDiscovery | None:
 def _served_by_multiplexer(home: Path, *, timeout: float) -> GatewayDiscovery | None:
     """A served secondary has no socket of its own: the default multiplexer's control socket
     answers for it, and its ``identify`` lists the home under ``served_profiles``. Only the
-    multiplexer's live descriptor proves service; a held ``gateway.lock`` alone does not."""
+    multiplexer's live descriptor proves service; a held ``gateway.lock`` alone does not. A standalone
+    secondary is never served, so the default gateway is not asked about it."""
     from hermes_cli.gateway_runtime_discovery import DiscoveryError, query_identify
-    from hermes_cli.gateway_runtime_multiplex import multiplexer_root_for
-    root = multiplexer_root_for(home)
+    from hermes_cli.gateway_runtime_multiplex import consultable_multiplexer_root
+    root = consultable_multiplexer_root(home)
     if root is None:
         return None
     try:
         payload = query_identify(root, timeout=timeout)
     except PermissionError as exc:
-        # The multiplexer's pipe proved the boundary: name it for the secondary too (#140706), unless
-        # the boot policy never serves this home (a standalone secondary starts its own gateway). Any
-        # other refusal is "not served" before a config is read, as on POSIX, where none is proven.
-        named = _refused_owner_verdict(exc)
-        if named is None:
-            return None
-        from hermes_cli.gateway_multiplex_mode import host_serves_named_profile
-        if host_serves_named_profile(root, home) is False:
-            return None
-        return named
+        # The multiplexer's pipe proved the boundary: name it for the secondary too (#140706). Any
+        # other refusal is "not served", as on POSIX, where none is proven.
+        return _refused_owner_verdict(exc)
     except (FileNotFoundError, ConnectionRefusedError, TimeoutError, DiscoveryError,
             OSError, ValueError, TypeError):
         return None
