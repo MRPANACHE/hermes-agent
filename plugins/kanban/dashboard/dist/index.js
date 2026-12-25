@@ -1262,14 +1262,52 @@
       return h("div", { className: "p-8 text-sm text-muted-foreground" },
         tx(t, "loading", "Loading Kanban board…"));
     }
+    // Shared with the load-failure view: a broken board must stay switchable.
+    const boardControls = h(React.Fragment, null,
+      h(BoardSwitcher, {
+        board: board,
+        boardList: boardList,
+        onSwitch: switchBoard,
+        onNewClick: function () { setShowNewBoard(true); },
+        onSettingsClick: function () { setShowBoardSettings(true); },
+        onUnbindProject: function () {
+          updateBoard(board, { project_id: "" })
+            .catch(function (e) { setError(String(e.message || e)); });
+        },
+        onDeleteBoard: deleteBoard,
+        requestDialog: function (req) { return kanbanDialogs.request(req); },
+      }),
+      showNewBoard ? h(NewBoardDialog, {
+        onCancel: function () { setShowNewBoard(false); },
+        onCreate: function (payload) {
+          return createNewBoard(payload).then(function () { setShowNewBoard(false); });
+        },
+      }) : null,
+      showBoardSettings ? h(BoardSettingsDialog, {
+        board: boardList.find(function (item) { return item.slug === board; })
+          || { slug: board },
+        onCancel: function () { setShowBoardSettings(false); },
+        onSave: function (payload) {
+          return updateBoard(board, payload).then(function () { setShowBoardSettings(false); });
+        },
+      }) : null,
+      h(KanbanDialogs, {
+        dialogProps: kanbanDialogs.dialogProps,
+        dialogState: kanbanDialogs.dialogState,
+      }),
+    );
     if (error && !boardData) {
-      return h(Card, null,
-        h(CardContent, { className: "p-6" },
-          h("div", { className: "text-sm text-destructive" },
-            tx(t, "loadFailed", "Failed to load Kanban board: "), error),
-          h("div", { className: "text-xs text-muted-foreground mt-2" },
-            tx(t, "loadFailedHint",
-              "The backend auto-creates kanban.db on first read. If this persists, check the dashboard logs.")),
+      const unreadable = boardList.some(function (b) { return b.slug === board && b.unreadable; });
+      return h("div", { className: "hermes-kanban flex flex-col gap-4" },
+        boardControls,
+        h(Card, null,
+          h(CardContent, { className: "p-6" },
+            h("div", { className: "text-sm text-destructive" },
+              tx(t, "loadFailed", "Failed to load Kanban board: "), error),
+            unreadable ? null : h("div", { className: "text-xs text-muted-foreground mt-2" },
+              tx(t, "loadFailedHint",
+                "The backend auto-creates kanban.db on first read. If this persists, check the dashboard logs.")),
+          ),
         ),
       );
     }
@@ -1279,33 +1317,7 @@
 
     return h(ErrorBoundary, null,
       h("div", { className: "hermes-kanban flex flex-col gap-4" },
-        h(BoardSwitcher, {
-          board: board,
-          boardList: boardList,
-          onSwitch: switchBoard,
-          onNewClick: function () { setShowNewBoard(true); },
-          onSettingsClick: function () { setShowBoardSettings(true); },
-          onUnbindProject: function () {
-            updateBoard(board, { project_id: "" })
-              .catch(function (e) { setError(String(e.message || e)); });
-          },
-          onDeleteBoard: deleteBoard,
-          requestDialog: function (req) { return kanbanDialogs.request(req); },
-        }),
-        showNewBoard ? h(NewBoardDialog, {
-          onCancel: function () { setShowNewBoard(false); },
-          onCreate: function (payload) {
-            return createNewBoard(payload).then(function () { setShowNewBoard(false); });
-          },
-        }) : null,
-        showBoardSettings ? h(BoardSettingsDialog, {
-          board: boardList.find(function (item) { return item.slug === board; })
-            || { slug: board },
-          onCancel: function () { setShowBoardSettings(false); },
-          onSave: function (payload) {
-            return updateBoard(board, payload).then(function () { setShowBoardSettings(false); });
-          },
-        }) : null,
+        boardControls,
         h(OrchestrationPanel, null),
         h(AttentionStrip, {
           boardData,
@@ -1334,10 +1346,6 @@
          onDelete: deleteSelected,
        }) : null,
         error ? h("div", { className: "text-xs text-destructive px-2" }, error) : null,
-        h(KanbanDialogs, {
-          dialogProps: kanbanDialogs.dialogProps,
-          dialogState: kanbanDialogs.dialogState,
-        }),
         h(BoardColumns, {
           board: filteredBoard,
           boardMeta: boardList.find(function (item) { return item.slug === board; }) || null,
@@ -2129,7 +2137,8 @@
     // task (so the user can discover multi-project before they need it)
     // OR when any non-default board exists.
     const totalAcrossAllBoards = list.reduce(function (n, b) { return n + (b.total || 0); }, 0);
-    const shouldShow = hasMultipleBoards || totalAcrossAllBoards > 0;
+    const anyUnreadable = list.some(function (b) { return b.unreadable; });
+    const shouldShow = hasMultipleBoards || totalAcrossAllBoards > 0 || anyUnreadable;
     if (!shouldShow) {
       return h("div", {
         className: "hermes-kanban-boardswitcher-compact",
@@ -2165,14 +2174,18 @@
               title: "Boards are independent work streams. Each board has its own tasks, tenants, and assignees.",
             }, selectChangeHandler(function (v) { if (v) props.onSwitch(v); })),
               list.map(function (b) {
-                const label = b.total > 0
-                  ? `${b.name || b.slug} · ${b.total}`
-                  : (b.name || b.slug);
+                const label = b.unreadable
+                  ? `${b.name || b.slug} · ${tx(t, "boardUnreadable", "unreadable")}`
+                  : b.total > 0
+                    ? `${b.name || b.slug} · ${b.total}`
+                    : (b.name || b.slug);
                 return h(SelectOption, { key: b.slug, value: b.slug }, label);
               }),
             ),
             h("span", { className: "text-xs text-muted-foreground" },
-              `${currentTotal || 0} task${currentTotal === 1 ? "" : "s"}`),
+              current && current.unreadable
+                ? `${tx(t, "boardUnreadable", "unreadable")} (${current.unreadable})`
+                : `${currentTotal || 0} task${currentTotal === 1 ? "" : "s"}`),
             h(BoardProjectBadge, { board: current, onUnbind: props.onUnbindProject }),
           ),
         ),

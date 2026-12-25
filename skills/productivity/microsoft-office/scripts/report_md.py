@@ -19,7 +19,7 @@ _HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 _BULLET = re.compile(r"^\s*[-*+]\s+(.*)$")
 _NUMBERED = re.compile(r"^\s*\d+[.)]\s+(.*)$")
 _THEMATIC_BREAK = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-_TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+_TABLE_RULE = re.compile(r"^\s*(?:\|\s*)?:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*(?:\|\s*)?$")
 _SOURCES_HEAD = re.compile(r"^(?:#{1,6}\s+)?(sources|references)\s*:?\s*$", re.IGNORECASE)
 _SOURCE_LINE = re.compile(
     r"^\s*(?:\[\^?(\d+)\]:?|(\d+)[.)])\s+<?(https?://[^\s>]+)>?\s*(?:[—–-]\s*(.*))?$")
