@@ -747,6 +747,7 @@ export const ga: Translations = {
       "Cartlannaigh an clár '{name}'? Bogfar é go boards/_archived/ ionas gur féidir é a aisghabháil níos déanaí. Ní bheidh tascanna an chláir seo le feiceáil aon áit san UI a thuilleadh.",
     archiveBoardTitle: "Cartlannaigh an clár seo",
     boardSwitcherHint: "Ligeann boards duit sruthanna oibre neamhghaolmhara a scaradh",
+    boardUnreadable: "doléite",
     taskCreatedWarning: "Cruthaíodh an tasc, ach: ",
     moveFailed: "Theip ar an mbogadh: ",
     bulkFailed: "Cnuasach: ",

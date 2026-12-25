@@ -10,7 +10,7 @@ import { registerPluginLocales } from '@/i18n/plugin-i18n'
 import { setConnection } from '@/store/session'
 
 import type * as KanbanApi from './api'
-import { $boardSlug, bindApi } from './api'
+import { $boardSlug, bindApi, fetchBoards } from './api'
 import { BoardSwitcher } from './board-switcher'
 import { KANBAN_LOCALES } from './i18n'
 
@@ -83,6 +83,20 @@ describe('board switcher', () => {
     mount()
 
     expect(await screen.findByText('Shipping')).toBeTruthy()
+  })
+
+  it('says a board is unreadable instead of dropping its count', async () => {
+    vi.mocked(fetchBoards).mockResolvedValueOnce({
+      boards: [{ name: 'Shipping', project_id: null, slug: 'shipping', total: null, unreadable: 'DatabaseError' }],
+      current: 'shipping'
+    })
+    mount()
+
+    const trigger = await screen.findByRole('button', { name: 'Board: Shipping, unreadable' })
+
+    expect(within(trigger).getByText('unreadable')).toBeTruthy()
+    fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false })
+    expect(within(await screen.findByRole('menuitem', { name: /Shipping/ })).getByText('unreadable')).toBeTruthy()
   })
 
   it('pins boards as tabs that switch, reorder without switching, and survive a reload', async () => {

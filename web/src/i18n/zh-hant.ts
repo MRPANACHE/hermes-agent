@@ -738,6 +738,7 @@ export const zhHant: Translations = {
       "封存看板「{name}」？看板將會移至 boards/_archived/，以便日後復原。此看板上的任務將不再出現在 UI 中的任何位置。",
     archiveBoardTitle: "封存此看板",
     boardSwitcherHint: "看板可將不相關的工作流分開",
+    boardUnreadable: "無法讀取",
     taskCreatedWarning: "任務已建立，但：",
     moveFailed: "移動失敗：",
     bulkFailed: "批次操作：",

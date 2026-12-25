@@ -738,6 +738,7 @@ export const it: Translations = {
       "Archiviare la bacheca '{name}'? Verrà spostata in boards/_archived/ in modo da poterla recuperare in seguito. Le attività di questa bacheca non appariranno più da nessuna parte nell'UI.",
     archiveBoardTitle: "Archivia questa bacheca",
     boardSwitcherHint: "Le bacheche ti permettono di separare flussi di lavoro non correlati",
+    boardUnreadable: "illeggibile",
     taskCreatedWarning: "Attività creata, ma: ",
     moveFailed: "Spostamento non riuscito: ",
     bulkFailed: "Massivo: ",
