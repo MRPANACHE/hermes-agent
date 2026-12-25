@@ -111,6 +111,8 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
                 raise RuntimeError("goal block lost task/run ownership")
 
     def _budget_block(reason: str, *, turns_used: int, last_response: str) -> None:
+        if worker_run_id is None:
+            raise RuntimeError("goal budget block requires task/run ownership")
         usage = {key: getattr(cli.agent, key, 0) or 0 for key in (
             "session_input_tokens", "session_output_tokens", "session_cache_read_tokens",
             "session_cache_write_tokens", "session_estimated_cost_usd")}

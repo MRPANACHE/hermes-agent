@@ -9,7 +9,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, NoReturn, Optional
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -110,7 +110,7 @@ def goal_budget_history(conn: sqlite3.Connection, task_id: str) -> dict:
         "SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND id>? AND kind='blocked'",
         (task_id, r.id, frontier)).fetchone()), None)
     if latest_budget:
-        start = latest_budget.metadata["goal_budget"].get("chain_start_run", latest_budget.id)
+        start = (latest_budget.metadata or {}).get("goal_budget", {}).get("chain_start_run", latest_budget.id)
     start = start or (runs[-1].id if runs else 0)
     for run in runs:
         if run.id < start:
@@ -149,7 +149,7 @@ def block_goal_budget(conn: sqlite3.Connection, task_id: str, *, expected_run_id
 def goal_budget_binding(conn: sqlite3.Connection, task_id: str) -> dict:
     """Admit only the current proven turn exhaustion, never a low turn setting."""
     from hermes_cli.kanban_db import BLOCK_RECURRENCE_LIMIT, DEFAULT_FAILURE_LIMIT, _budget_assignment, _parents_satisfied, _pid_alive, get_task, goal_budget_history, list_runs
-    def deny(reason: str) -> None:
+    def deny(reason: str) -> NoReturn:
         raise ValueError(reason)
 
     task = get_task(conn, task_id)
@@ -289,7 +289,7 @@ def ready_resume_binding(conn, task_id, *, before_event=None, before_comment=Non
     Optional cutoffs let the guard compare the pre-decision history exactly.
     """
     from hermes_cli.kanban_db import get_task, list_runs, parent_ids
-    def deny(reason):
+    def deny(reason: str) -> NoReturn:
         raise ValueError(reason)
 
     task = get_task(conn, task_id)

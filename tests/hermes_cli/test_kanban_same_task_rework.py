@@ -40,14 +40,14 @@ def test_canonical_rework_allows_same_task_claim(conn):
 @pytest.mark.parametrize("mutation", ["missing_event", "wrong_run", "wrong_owner", "bad_payload", "later_run"])
 def test_rework_permission_does_not_outlive_provenance(conn, mutation):
     tid = rework(conn)
-    if mutation == "missing_event":
-        conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='changes_requested'", (tid,))
-    elif mutation == "wrong_run":
-        conn.execute("UPDATE task_events SET run_id=NULL WHERE task_id=? AND kind='changes_requested'", (tid,))
-    elif mutation == "wrong_owner":
-        conn.execute("UPDATE tasks SET assignee='other' WHERE id=?", (tid,))
-    elif mutation == "bad_payload":
-        conn.execute("UPDATE task_events SET payload='{}' WHERE task_id=? AND kind='changes_requested'", (tid,))
+    sql_by_case = {
+        'missing_event': ("DELETE FROM task_events WHERE task_id=? AND kind='changes_requested'", (tid,)),
+        'wrong_run': ("UPDATE task_events SET run_id=NULL WHERE task_id=? AND kind='changes_requested'", (tid,)),
+        'wrong_owner': ("UPDATE tasks SET assignee='other' WHERE id=?", (tid,)),
+        'bad_payload': ("UPDATE task_events SET payload='{}' WHERE task_id=? AND kind='changes_requested'", (tid,)),
+    }
+    if mutation in sql_by_case:
+        conn.execute(*sql_by_case[mutation])
     else:
         assert kb.claim_task(conn, tid) is not None
         assert kb.block_task(conn, tid, reason="transient", kind="transient")

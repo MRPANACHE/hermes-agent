@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -27,6 +28,7 @@ from typing import TYPE_CHECKING
 
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.kanban_worker_env import _worker_profile_scope, _worker_terminal_timeout_env
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 
 if TYPE_CHECKING:
@@ -35,10 +37,6 @@ if TYPE_CHECKING:
 
 from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
 
-# Keep a little wall-clock budget for the worker to observe a terminal timeout
-# and make a terminal board call (kanban_block/kanban_complete/kanban_request_review)
-# before max_runtime_seconds kills it.
-KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
 
 # A healthy worker is still alive for a while after kanban_complete /
 # kanban_request_review returns (final assistant turn, session persistence), so
@@ -2374,80 +2372,6 @@ def _resolve_hermes_argv() -> list[str]:
     return _module_hermes_argv()
 
 
-def _worker_terminal_timeout_env(
-    max_runtime_seconds: Optional[int],
-    current_timeout: Optional[str],
-) -> Optional[str]:
-    """Return a worker-scoped TERMINAL_TIMEOUT override, if needed.
-
-    When ``max_runtime_seconds`` exceeds the terminal tool's default timeout,
-    raise only the child's default so a long command isn't killed by the
-    generic terminal default first.
-    """
-    if max_runtime_seconds is None:
-        return None
-    try:
-        runtime = int(max_runtime_seconds)
-    except (TypeError, ValueError):
-        return None
-    if runtime <= 0:
-        return None
-
-    desired = max(1, runtime - KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS)
-    try:
-        existing = int(str(current_timeout).strip()) if current_timeout else 0
-    except (TypeError, ValueError):
-        existing = 0
-    if existing >= desired:
-        return None
-    return str(desired)
-
-
-@contextlib.contextmanager
-def _worker_profile_scope(hermes_home: str, *, bind_home: bool = True):
-    """Bind an assigned profile's runtime scope (secrets + terminal policy, optionally home) for
-    one dispatch-side read or spawn-env build.
-
-    The dispatcher runs detached from any turn, so nothing binds a profile for it: ``load_config``,
-    the toolset probes' ``get_secret`` reads and ``build_subprocess_env``'s passthrough resolution
-    all fall back to the LAUNCH profile's ambient ``os.environ`` / ``TERMINAL_*``. Binding was
-    previously conditional on ``is_multiplex_active()``, so on a single-profile host a worker for
-    profile B was built entirely from the dispatcher's own environment.
-
-    ``bind_home=False`` for the spawn-env build: which variables may cross into a child is the
-    dispatcher's ``terminal.env_passthrough`` policy; only their values come from the assignee's
-    scope. Toolset resolution binds the home and terminal policy as usual.
-
-    The secret mapping is never widened: a profile that is not this process's own home gets its own
-    ``.env`` + external sources ONLY, while the launch home keeps its established
-    env-over-``.env`` precedence (``launch_secret_scope``) so systemd / ``op run`` injection still
-    resolves for a standalone dispatcher.
-    """
-    from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
-    from hermes_constants import get_process_hermes_home, reset_hermes_home_override, set_hermes_home_override
-    from terminal_backends.terminal_scope import install_profile_terminal_scope, reset_terminal_scope
-    from tui_gateway.launch_profile_policy import launch_secret_scope, launch_terminal_env
-
-    home = Path(hermes_home)
-    is_launch_home = str(home.resolve()) == str(Path(get_process_hermes_home()).resolve())
-    home_token = secret_token = terminal_token = None
-    try:
-        home_token = set_hermes_home_override(str(home)) if bind_home else None
-        secret_token = set_secret_scope(
-            launch_secret_scope(home) if is_launch_home else build_profile_secret_scope(home),
-            profile_home=None if is_launch_home else str(home))
-        terminal_token = install_profile_terminal_scope(
-            home, env_overlay=launch_terminal_env() if is_launch_home else None) if bind_home else None
-        yield
-    finally:
-        if terminal_token is not None:
-            reset_terminal_scope(terminal_token)
-        if secret_token is not None:
-            reset_secret_scope(secret_token)
-        if home_token is not None:
-            reset_hermes_home_override(home_token)
-
-
 def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[str]]:
     """Return the assigned profile's effective CLI toolsets for a worker.
 
@@ -2665,13 +2589,13 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     env.pop(DELEGATED_CHILD_ENV_MARKER, None)
     env.pop("HERMES_TUI", None)
 
-    if direct_command:
+    if worker_config is not None:
         ignored = [name for name in ("skills", "model_override", "provider_override", "reasoning_effort", "goal_mode")
                    if getattr(task, name)]
         if ignored:
             _kb._log.warning("kanban worker: task %s runs a direct command; agent-only settings ignored: %s",
                              task.id, ", ".join(ignored))
-        env["HERMES_KANBAN_WORKER_COMMAND"] = _kb._json_or_null(list(worker_config.command))
+        env["HERMES_KANBAN_WORKER_COMMAND"] = json.dumps(list(worker_config.command), ensure_ascii=False)
         env[_kb._WORKER_COMPLETION_MODE_ENV] = worker_config.completion_mode
         cmd = [sys.executable, "-P", "-m", "hermes_cli.kanban_command_worker"]
         root = project_root_str()
@@ -2766,84 +2690,9 @@ def run_daemon(
         stop_event.wait(timeout=interval)
 
 
-def check_respawn_guard(
-    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
-    pr_states: Optional[dict[str, str]] = None,
-) -> Optional[str]:
-    """Moved respawn checks plus dispatch-local cooldown, budget and PR admission rules."""
-    rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
-    latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
-        "WHERE task_id = ? AND ended_at IS NOT NULL ORDER BY ended_at DESC, id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    infrastructure = (latest_run is not None
-                      and latest_run["outcome"] in {"spawn_failed", "interrupted"}
-                      and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
-    ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
-    if rl_cooldown > 0 and ended_at is not None and (int(time.time()) - ended_at) < rl_cooldown:
-        return "infrastructure_cooldown"
-
-    reason = _respawn_guard.check_respawn_guard(conn, task_id, lane=lane)
-    if reason not in (None, "active_pr"):
-        return reason
-
-    task = _kb.get_task(conn, task_id)
-    if task and task.max_runtime_seconds is not None and conn.execute(
-            "SELECT 1 FROM task_events WHERE task_id=? AND kind='budget_continued' LIMIT 1", (task_id,)).fetchone():
-        history = _kb.goal_budget_history(conn, task_id)
-        if history["active_chain"] and history["runtime_seconds"] >= task.max_runtime_seconds:
-            return "budget_runtime_limit_reached: explicit operator action required"
-    if reason is None:
-        return None
-
-    from hermes_cli.kanban_pr_guard import pr_comments
-    now = int(time.time())
-    pr_times = [t for t, comment in pr_comments(conn, task_id, now)
-                if any((pr_states or {}).get(url) not in {"MERGED", "CLOSED"}
-                       for url in _respawn_guard._RESPAWN_GUARD_PR_URL_RE.findall(
-                           _kb._lossy_text(comment["body"]) or ""))
-                and not _kb._initial_parent_pr_reference(conn, task_id, comment)]
-    if not pr_times:
-        return None
-    if any(_respawn_guard._is_handoff_event(event["kind"], event["payload"])
-           for _, event in _respawn_guard._rows_since(
-               conn, "task_events", task_id, max(pr_times),
-               "AND kind IN ('assigned', 'changes_requested', 'review_reopened')",
-               cols=", kind, payload", strict=True)):
-        return None
-    rework = conn.execute(
-        "SELECT 1 FROM task_runs r JOIN task_events e "
-        "ON e.task_id = r.task_id AND e.run_id = r.id "
-        "JOIN tasks t ON t.id = r.task_id "
-        "WHERE r.task_id = ? AND r.id = "
-        "(SELECT MAX(id) FROM task_runs WHERE task_id = ?) "
-        "AND r.outcome = 'changes_requested' "
-        "AND e.kind = 'changes_requested' AND json_valid(e.payload) "
-        "AND json_extract(e.payload, '$.status') IN ('ready', 'todo') "
-        "AND json_extract(e.payload, '$.implementer') = t.assignee "
-        "AND t.status = 'ready' AND t.current_run_id IS NULL LIMIT 1",
-        (task_id, task_id),
-    ).fetchone()
-    if rework:
-        return None
-    last_comment = conn.execute(
-        "SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind = 'commented'",
-        (task_id,),
-    ).fetchone()
-    if last_comment and last_comment["id"] is not None and conn.execute(
-            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'unblocked' AND id > ? LIMIT 1",
-            (task_id, last_comment["id"]),
-    ).fetchone():
-        return None
-    if _kb.ready_resume_admitted(conn, task_id):
-        return None
-    return "active_pr"
-
-
 # Late-bound origin namespace; bind only after every public function exists.
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
-from hermes_cli import kanban_db_respawn_guard as _respawn_guard
+from hermes_cli.kanban_db_respawn_guard import dispatch_respawn_guard as check_respawn_guard

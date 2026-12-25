@@ -123,7 +123,7 @@ def run_kanban_goal_loop(
             )
             try:
                 (judge_unavailable_fn or block_fn)(unavailable_reason)
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- arbitrary lifecycle callback; stop rather than continue unrecorded
                 _log(f"kanban goal loop: could not retain judge block ({exc}); stopping")
                 return _result("stopped", "judge unavailable block failed")
             return _result("blocked_judge_unavailable", unavailable_reason)
@@ -165,7 +165,7 @@ def run_kanban_goal_loop(
                     budget_block_fn(budget_reason, turns_used=turns_used, last_response=last_response)
                 else:
                     _block(budget_reason)
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- arbitrary lifecycle callback; stop rather than continue unrecorded
                 _log(f"kanban goal loop: budget block failed ({exc}); stopping")
                 return _result("stopped", "budget block failed")
             return _result("blocked_budget", "turn budget exhausted")

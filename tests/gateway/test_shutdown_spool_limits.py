@@ -1,14 +1,11 @@
 """Recovery must not retain every decoded spool payload while sorting."""
 
+import importlib
 import tracemalloc
 from pathlib import Path
 
 import pytest
 
-# Herstel laadt deze twee pas bij eerste gebruik. Vooraf laden, zodat de piek hieronder alleen het
-# geheugen van het herstel meet: upstream draait dit bestand in een gedeelde worker, deze fork per bestand.
-import gateway.session_transcript  # noqa: F401
-import persistence.conversation.messages  # noqa: F401
 from gateway import shutdown_flush
 
 
@@ -29,6 +26,9 @@ def test_recovery_payload_memory_does_not_scale_with_backlog(
     class Sink:
         messages = Messages()
 
+    # Meet de herstelpiek, niet de eerste import in een geïsoleerde CI-worker.
+    importlib.import_module("gateway.session_transcript")
+    importlib.import_module("persistence.conversation.messages")
     tracemalloc.start()
     try:
         assert shutdown_flush.recover_pending_to_db(Sink()) == 24

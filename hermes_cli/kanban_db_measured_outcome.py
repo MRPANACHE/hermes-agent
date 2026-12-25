@@ -43,8 +43,11 @@ def apply_measured_outcome(conn, *, task_id, profile, expected_run_id, action,
             payload = json.loads(known["payload"])
             if payload["action"] != action or payload["expected_run_id"] != expected_run_id:
                 raise ValueError("measured_outcome_conflict")
+            task = kb.get_task(conn, task_id)
+            if task is None:
+                return {"applied": False, "reason": "native_task_changed_or_active"}
             return {"applied": True, "replay": True, "event_id": known["id"],
-                    "status": kb.get_task(conn, task_id).status}
+                    "status": task.status}
         task = kb.get_task(conn, task_id)
         latest = conn.execute("SELECT id,profile FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
                               (task_id,)).fetchone()

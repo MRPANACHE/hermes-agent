@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import suppress
 from pathlib import Path
 from typing import Mapping, NamedTuple, NoReturn, Sequence
 
@@ -1323,25 +1324,21 @@ def terminate_process_tree(pid: int, *, force: bool = False) -> None:
                 check=False,
                 creationflags=windows_hide_flags(),
             )
-        except Exception:
-            pass
+        except (OSError, subprocess.TimeoutExpired):
+            return  # the process may already be gone, or taskkill unavailable
         return
 
     import signal
 
     signum = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
-    try:
+    with suppress(OSError):
         pgid = os.getpgid(int(pid))
         killpg = getattr(os, "killpg", None)
         if pgid == int(pid) and killpg is not None:
             killpg(pgid, signum)
             return
-    except Exception:
-        pass
-    try:
+    with suppress(OSError):
         os.kill(int(pid), signum)
-    except Exception:
-        pass
 
 
 def bounded_probe_run(

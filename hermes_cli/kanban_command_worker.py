@@ -48,7 +48,7 @@ def _fail(message: str) -> int:
 
 
 def _term_grace() -> float:
-    raw = os.environ.get("HERMES_KANBAN_COMMAND_TERM_GRACE", "")
+    raw = os.environ.get("HERMES_KANBAN_COMMAND_TERM_GRACE", "")  # health: allow HX002 -- private subprocess teardown fixture terminates the real child
     try:
         value = float(raw)
     except ValueError:
@@ -150,8 +150,8 @@ def _observe_self_reported_exit(conn, kb, task_id: str, run_id: int | None) -> N
 
 
 def main() -> int:
-    raw_argv = os.environ.get("HERMES_KANBAN_WORKER_COMMAND", "")
-    task_id = os.environ.get("HERMES_KANBAN_TASK_ID") or os.environ.get(
+    raw_argv = os.environ.get("HERMES_KANBAN_WORKER_COMMAND", "")  # health: allow HX002 -- dispatcher-to-worker argv payload, not a user setting
+    task_id = os.environ.get("HERMES_KANBAN_TASK_ID") or os.environ.get(  # health: allow HX002 -- native task binding from the dispatch parent
         "HERMES_KANBAN_TASK", ""
     )
     if not raw_argv or not task_id:
@@ -251,7 +251,7 @@ def main() -> int:
                 else:
                     reason = f"worker command exited with code {returncode}"
                 kb.block_task(conn, task_id, reason=reason, expected_run_id=run_id)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- preserve failure at the worker exit reporting boundary
         return _fail(f"could not report exit {returncode} for {task_id}: {exc}")
     return 0
 

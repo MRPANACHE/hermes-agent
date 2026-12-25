@@ -8,11 +8,15 @@ shlex quoting of JSON metadata, structured-JSON failures). Humans use CLI/dashbo
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import os
+import re
+import stat
 import time
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.delegation_context import owned_kanban_task
@@ -22,6 +26,7 @@ from tools.registry import no_cache_check_fn, registry, tool_error
 from tools.results import DEFAULT_RESULT_SIZE_CHARS
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_db_project_link import same_dir_workspace
+from hermes_cli.kanban_db_run_limits import validate_supervisor_decision
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
@@ -1004,7 +1009,6 @@ def _handle_comment(args: dict, **kw) -> str:
         if decision is None:
             cid = kb.add_comment(conn, tid, author=author, body=str(body))
         else:
-            from hermes_cli.kanban_db_run_limits import validate_supervisor_decision
             with kb.write_txn(conn, allow_nested=True):
                 validate_supervisor_decision(conn, tid, decision)
                 cid = kb.add_comment(conn, tid, author=author, body=str(body))
@@ -1386,10 +1390,6 @@ _GOAL_AUTHORITY_SOURCES = {
 
 def _goal_worker_authority(task, original, delivery):
     """Resolve only the pinned native ingress mandate, never generic includes."""
-    import hashlib
-    from pathlib import Path
-    import re
-    import stat
 
     if not isinstance(original, dict) or "worker_authority" not in original:
         # The compact native header explicitly requires a pinned source.
@@ -1575,7 +1575,6 @@ def _goal_handoff_context(kb, conn, task) -> str:
     latest = max(runs, key=lambda run: (run.started_at, run.id), default=None)
     active_comments = []
     historical_refs = []
-    import hashlib
 
     for comment in comments:
         if comment.id in verified_comment_ids:

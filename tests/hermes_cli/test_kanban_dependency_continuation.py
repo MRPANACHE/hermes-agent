@@ -98,23 +98,19 @@ class DependencyContinuation(unittest.TestCase):
         for mutation in ("wrong_run", "wrong_owner", "missing_promote", "promote_before_wait", "bad_payload", "wrong_kind", "no_parent", "active_lock", "active_pid", "active_pointer", "active_run", "new_comment"):
             with self.subTest(mutation=mutation):
                 tid, _, _ = self.resolved()
-                if mutation == "wrong_run":
-                    self.conn.execute("UPDATE task_events SET run_id=NULL WHERE task_id=? AND kind='dependency_wait'", (tid,))
-                elif mutation == "wrong_owner":
-                    self.conn.execute("UPDATE tasks SET assignee='other' WHERE id=?", (tid,))
-                elif mutation == "missing_promote":
-                    self.conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='promoted'", (tid,))
-                elif mutation == "promote_before_wait":
-                    self.conn.execute("UPDATE task_events SET kind=CASE kind WHEN 'promoted' THEN 'dependency_wait' ELSE 'promoted' END WHERE task_id=? AND kind IN ('promoted','dependency_wait')", (tid,))
-                elif mutation == "bad_payload":
-                    self.conn.execute("UPDATE task_events SET payload='invalid' WHERE task_id=? AND kind='dependency_wait'", (tid,))
-                elif mutation == "wrong_kind":
-                    self.conn.execute("UPDATE task_events SET payload='{}' WHERE task_id=? AND kind='dependency_wait'", (tid,))
-                elif mutation == "no_parent":
-                    self.conn.execute("DELETE FROM task_links WHERE child_id=?", (tid,))
-                elif mutation == "active_run":
-                    self.conn.execute("UPDATE task_runs SET ended_at=NULL WHERE task_id=?", (tid,))
-                elif mutation == "new_comment":
+                sql_by_case = {
+                    'wrong_run': ("UPDATE task_events SET run_id=NULL WHERE task_id=? AND kind='dependency_wait'", (tid,)),
+                    'wrong_owner': ("UPDATE tasks SET assignee='other' WHERE id=?", (tid,)),
+                    'missing_promote': ("DELETE FROM task_events WHERE task_id=? AND kind='promoted'", (tid,)),
+                    'promote_before_wait': ("UPDATE task_events SET kind=CASE kind WHEN 'promoted' THEN 'dependency_wait' ELSE 'promoted' END WHERE task_id=? AND kind IN ('promoted','dependency_wait')", (tid,)),
+                    'bad_payload': ("UPDATE task_events SET payload='invalid' WHERE task_id=? AND kind='dependency_wait'", (tid,)),
+                    'wrong_kind': ("UPDATE task_events SET payload='{}' WHERE task_id=? AND kind='dependency_wait'", (tid,)),
+                    'no_parent': ('DELETE FROM task_links WHERE child_id=?', (tid,)),
+                    'active_run': ('UPDATE task_runs SET ended_at=NULL WHERE task_id=?', (tid,)),
+                }
+                if mutation in sql_by_case:
+                    self.conn.execute(*sql_by_case[mutation])
+                elif mutation == 'new_comment':
                     kb.add_comment(self.conn, tid, author="owner", body="new source after promotion")
                 else:
                     column, value = {"active_lock": ("claim_lock", "fixture"), "active_pid": ("worker_pid", 12345), "active_pointer": ("current_run_id", 12345)}[mutation]

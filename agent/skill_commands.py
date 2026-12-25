@@ -1195,7 +1195,7 @@ def _load_bundled_skill_payload(
             _parse_frontmatter,
             skill_matches_platform,
         )
-    except Exception:
+    except ImportError:
         return None
 
     from hermes_cli._startup_fast import project_root_str
@@ -1208,7 +1208,7 @@ def _load_bundled_skill_payload(
     try:
         content = skill_md.read_text(encoding="utf-8-sig", errors="replace")
         frontmatter, _body = _parse_frontmatter(content)
-    except Exception:
+    except (OSError, ValueError):
         return None
 
     if not skill_matches_platform(frontmatter):

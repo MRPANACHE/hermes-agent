@@ -64,6 +64,9 @@ import sys
 import threading
 from pathlib import Path
 
+import hermes_constants
+from terminal_backends import workspace_paths
+
 try:  # POSIX only: the account home comes from the password database, never from $HOME
     import pwd
 except ImportError:  # pragma: no cover - Windows: the allowance stays off
@@ -144,9 +147,7 @@ def _live_workspaces() -> list[str] | None:
 
 def _hermes_trees() -> list[str]:
     """The active Hermes home and, for a named profile, the Hermes root above it."""
-    from hermes_constants import get_hermes_home
-
-    home = os.path.realpath(str(get_hermes_home()))  # an unresolvable home raises: the caller then asks
+    home = os.path.realpath(str(hermes_constants.get_hermes_home()))  # an unresolvable home raises: the caller then asks
     parent = os.path.dirname(home)
     if os.path.basename(parent) == "profiles":
         return [home, os.path.dirname(parent)]
@@ -184,7 +185,7 @@ def _profile_trees(homes: set[str]) -> list[str]:
 def _named_targets(place: str) -> set[str]:
     """Where links under the usual spellings of the protected names in ``place`` lead, without listing it; a
     plain file there is covered by the directory itself. No access is no error."""
-    from tools.builtin.files.guards import _PROTECTED_INSTRUCTION_BASENAMES
+    from tools.builtin.files.guards import _PROTECTED_INSTRUCTION_BASENAMES  # health: allow PLC0415 -- guards imports this module to enforce the same policy
 
     names = set()
     for name in _PROTECTED_INSTRUCTION_BASENAMES:
@@ -200,7 +201,7 @@ def _instruction_targets(workspaces: list[str], homes: set[str]) -> set[str]:
 
     Lists those directories only, no trees, so a write stays quick. An unreadable live directory raises (the
     caller then asks); a subdirectory of a home that cannot be listed is looked up by name."""
-    from tools.builtin.files.guards import _PROTECTED_INSTRUCTION_BASENAMES, _protected_instruction_config
+    from tools.builtin.files.guards import _PROTECTED_INSTRUCTION_BASENAMES, _protected_instruction_config  # health: allow PLC0415 -- guards imports this module to enforce the same policy
 
     patterns = [pattern.lower() for pattern in _protected_instruction_config()[1]]
     targets: set[str] = set()
@@ -318,13 +319,11 @@ def registration_write_reason(filepath: str, task_id: str = "default") -> str | 
     forge that proof, so such a write ALWAYS asks, however the path is spelled (as written, resolved, or as a
     directory entry) and whichever operation (write, patch, V4A Add/Update/Delete/Move endpoint) names it.
     A local path that cannot be resolved asks as well. Non-local backends have nothing to protect here: ``None``."""
-    from terminal_backends.workspace_paths import (
-        _expand_tilde, _resolve_base_dir, _resolve_entry_for_task, _resolve_path_for_task, _terminal_env_type_for_task)
 
     try:
-        if _terminal_env_type_for_task(task_id) != "local":
+        if workspace_paths._terminal_env_type_for_task(task_id) != "local":
             return None  # a container, ssh or hosted path is no host path: the allowance never applies there
-        from terminal_backends.hosted_scope import hosted_scope
+        from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- optional on a legacy runtime without hosted sandboxes
 
         if hosted_scope() is not None:
             return None
@@ -332,9 +331,9 @@ def registration_write_reason(filepath: str, task_id: str = "default") -> str | 
         pass
     try:
         spellings = {
-            os.path.normpath(os.path.join(str(_resolve_base_dir(task_id)), _expand_tilde(filepath))),
-            str(_resolve_path_for_task(filepath, task_id)),
-            str(_resolve_entry_for_task(filepath, task_id))}
+            os.path.normpath(os.path.join(str(workspace_paths._resolve_base_dir(task_id)), workspace_paths._expand_tilde(filepath))),
+            str(workspace_paths._resolve_path_for_task(filepath, task_id)),
+            str(workspace_paths._resolve_entry_for_task(filepath, task_id))}
     except Exception:  # health: allow BLE001 -- security boundary: whatever cannot be judged keeps asking
         return ".git (worktree registration)"
     for spelling in spellings:
@@ -423,16 +422,13 @@ def is_granted(path: str) -> bool:
 
 
 def _allowed(filepath: str, task_id: str) -> bool:
-    from terminal_backends.workspace_paths import (
-        _expand_tilde, _resolve_base_dir, _resolve_entry_for_task, _resolve_path_for_task,
-        _terminal_env_type_for_task)
 
     if sys.platform != "linux":
         return False  # the pinned write needs /proc/self/fd and openat semantics
-    if _terminal_env_type_for_task(task_id) != "local":
+    if workspace_paths._terminal_env_type_for_task(task_id) != "local":
         return False
     try:
-        from terminal_backends.hosted_scope import hosted_scope
+        from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- optional on a legacy runtime without hosted sandboxes
 
         if hosted_scope() is not None:
             return False
@@ -443,14 +439,14 @@ def _allowed(filepath: str, task_id: str) -> bool:
         return False
     # Both spellings must pass: the path as written (a live name that merely points into a working copy
     # fails here) and where it really lands (a working-copy name that points at a live file fails there).
-    written = os.path.normpath(os.path.join(str(_resolve_base_dir(task_id)), _expand_tilde(filepath)))
-    real = os.path.realpath(str(_resolve_path_for_task(filepath, task_id)))
+    written = os.path.normpath(os.path.join(str(workspace_paths._resolve_base_dir(task_id)), workspace_paths._expand_tilde(filepath)))
+    real = os.path.realpath(str(workspace_paths._resolve_path_for_task(filepath, task_id)))
     if not (all(_acceptable_location(spelling, workspaces) for spelling in {written, real})
             and _not_hardlinked(real)):
         return False
     grants = _grants()
     if grants is not None:
-        entry = os.path.normpath(str(_resolve_entry_for_task(filepath, task_id)))
+        entry = os.path.normpath(str(workspace_paths._resolve_entry_for_task(filepath, task_id)))
         grants[filepath] = (real, entry)
     return True
 

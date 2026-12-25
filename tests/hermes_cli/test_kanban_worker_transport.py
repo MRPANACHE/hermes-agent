@@ -6,7 +6,10 @@ import pytest
 
 from hermes_cli import kanban_db_dispatch as dispatch
 from hermes_cli.config import atomic_config_write
-from tests.hermes_cli.test_kanban_worker_command import _make_task, spawn_env, _write_profile
+from tests.hermes_cli import test_kanban_worker_command as fixtures
+from tests.hermes_cli.test_kanban_worker_command import _make_task, _write_profile
+
+spawn_env = fixtures.spawn_env
 
 
 @pytest.fixture(autouse=True)

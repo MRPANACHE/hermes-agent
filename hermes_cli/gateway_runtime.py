@@ -611,7 +611,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
                 from hermes_cli.gateway_runtime_service import refresh_ready_owner_launcher
                 refresh_ready_owner_launcher(home, observed)
                 return observed
-            if status is not None and observed.state == "absent":
+            if child is not None and status is not None and observed.state == "absent":
                 # The one start this invocation requested died without leaving an owner: waiting
                 # out the deadline cannot change that, and this call never launches a second one.
                 # Its own (redacted) output is the answer the user needs, not a pointer to a file.

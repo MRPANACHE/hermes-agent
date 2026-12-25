@@ -9,6 +9,7 @@ import importlib
 import logging
 import threading
 import time
+from collections import OrderedDict
 from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -56,6 +57,8 @@ def _tuple_agent(entry: Any) -> Any:
 
 class GatewayAgentCacheMixin:
     """Agent cache, session model overrides, turn leases, run generations and conversation-scope reset for GatewayRunner."""
+
+    _agent_cache: OrderedDict[str, tuple]
 
     @classmethod
     def _extract_cache_busting_config(cls, user_config: dict | None) -> dict:

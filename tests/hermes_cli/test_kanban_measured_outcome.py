@@ -42,16 +42,14 @@ def test_stale_feedback_never_overwrites_changed_work(conn, mutation):
     args = waiting(conn)
     tid = args["task_id"]
     with kb.write_txn(conn):
-        if mutation == "active":
-            conn.execute("UPDATE task_runs SET ended_at=NULL WHERE id=?", (args["expected_run_id"],))
-        elif mutation == "new_run":
-            conn.execute("INSERT INTO task_runs(task_id,profile,status,started_at,ended_at) VALUES (?,?, 'done',1,2)", (tid, "owner"))
-        elif mutation == "human":
-            conn.execute("UPDATE tasks SET status='blocked',block_kind='needs_input' WHERE id=?", (tid,))
-        elif mutation == "owner":
-            conn.execute("UPDATE tasks SET assignee='another' WHERE id=?", (tid,))
-        else:
-            conn.execute("UPDATE tasks SET claim_lock='claimed' WHERE id=?", (tid,))
+        sql_by_case = {
+            'active': ('UPDATE task_runs SET ended_at=NULL WHERE id=?', (args['expected_run_id'],)),
+            'new_run': ("INSERT INTO task_runs(task_id,profile,status,started_at,ended_at) VALUES (?,?, 'done',1,2)", (tid, 'owner')),
+            'human': ("UPDATE tasks SET status='blocked',block_kind='needs_input' WHERE id=?", (tid,)),
+            'owner': ("UPDATE tasks SET assignee='another' WHERE id=?", (tid,)),
+            'claim': ("UPDATE tasks SET claim_lock='claimed' WHERE id=?", (tid,)),
+        }
+        conn.execute(*sql_by_case[mutation])
     before = kb.get_task(conn, tid).status
     assert apply_measured_outcome(conn, **args, action="close")["applied"] is False
     assert kb.get_task(conn, tid).status == before
@@ -60,7 +58,6 @@ def test_stale_feedback_never_overwrites_changed_work(conn, mutation):
 @pytest.mark.parametrize("action,status", [("close", "done"), ("reopen", "ready")])
 @pytest.mark.parametrize("relative", [False, True])
 def test_module_entrypoint_opens_argv_path(conn, tmp_path, monkeypatch, capsys, action, status, relative):
-    import json
     from hermes_cli.kanban_db_measured_outcome import main
 
     args = waiting(conn)

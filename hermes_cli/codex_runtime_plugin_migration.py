@@ -86,6 +86,22 @@ def _str_map(d: dict) -> dict[str, str]:
     return {str(k): str(v) for k, v in d.items()}
 
 
+def _translate_tool_filters(tools_cfg, out: dict[str, Any], skipped: list[str]) -> None:
+    if tools_cfg is None:
+        return
+    if not isinstance(tools_cfg, dict):
+        skipped.append("tools (expected mapping)")
+        return
+    for hermes_key, codex_key in (("include", "enabled_tools"), ("exclude", "disabled_tools")):
+        values = tools_cfg.get(hermes_key)
+        if values is None:
+            continue
+        if not isinstance(values, list) or not all(isinstance(value, str) and value.strip() for value in values):
+            skipped.append(f"tools.{hermes_key} (expected string list)")
+            continue
+        out[codex_key] = [value.strip() for value in values]
+
+
 def _translate_one_server(name: str, hermes_cfg: dict) -> tuple[Optional[dict], list[str]]:
     """Translate one Hermes MCP server config to codex's inline-table dict.
 
@@ -124,21 +140,7 @@ def _translate_one_server(name: str, hermes_cfg: dict) -> tuple[Optional[dict], 
                 skipped.append(note)
     if hermes_cfg.get("enabled") is False:
         out["enabled"] = False
-    tools_cfg = hermes_cfg.get("tools")
-    if tools_cfg is not None:
-        if not isinstance(tools_cfg, dict):
-            skipped.append("tools (expected mapping)")
-        else:
-            for hermes_key, codex_key in (("include", "enabled_tools"), ("exclude", "disabled_tools")):
-                values = tools_cfg.get(hermes_key)
-                if values is None:
-                    continue
-                if not isinstance(values, list) or not all(
-                    isinstance(value, str) and value.strip() for value in values
-                ):
-                    skipped.append(f"tools.{hermes_key} (expected string list)")
-                    continue
-                out[codex_key] = [value.strip() for value in values]
+    _translate_tool_filters(hermes_cfg.get("tools"), out, skipped)
     for key in hermes_cfg:
         if key in _KEYS_DROPPED_WITH_WARNING:
             skipped.append(f"{key} (no codex equivalent)")

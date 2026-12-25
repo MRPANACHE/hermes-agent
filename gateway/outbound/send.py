@@ -24,6 +24,7 @@ from gateway.outbound.senders import (
 from gateway.platform_adapter import AdapterFactory
 from gateway.platforms.docker_media_paths import stage_docker_media
 from gateway.platforms.plugin_send import StandaloneSender
+from gateway.session_context import get_session_env
 from tools.context import run_async
 from tools.registry import tool_error
 from hermes_cli.profile_env import load_env_file
@@ -525,7 +526,6 @@ async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None
     except SharedBotTargetRefused as e:
         return {"error": str(e)}  # no standalone fallback: that would be the same refusal's bypass
     if platform_name == "buzz" and runner is not None:
-        from gateway.session_context import get_session_env
         profile = get_session_env("HERMES_SESSION_PROFILE", "").strip() or None
         resolver = getattr(runner, "_authorization_adapter", None)
         try:
@@ -533,7 +533,7 @@ async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None
                 adapter = resolver(platform, profile=profile)
             elif profile and profile != "default":
                 adapter = None
-        except Exception:
+        except Exception:  # health: allow BLE001 -- a profile adapter lookup failure may not fall back across profiles
             adapter = None
         if adapter is None:
             return {"error": "No live Buzz adapter for the current profile"}
@@ -604,14 +604,14 @@ async def _send_live_buzz_media(adapter, chat_id, message, media_files, *, threa
             return {"error": f"Buzz media send failed: {_bounded_send_error(result.error or 'missing event ID')}",
                     "sent_message_ids": message_ids}
         message_ids.append(result.message_id)
-    from gateway.platforms.base import BasePlatformAdapter
+    from gateway.platforms.base import BasePlatformAdapter  # health: allow PLC0415 -- defer the platform base until adapter media delivery
     total = len(media_files)
     for index, media in enumerate(media_files):
         media_path = media[0] if isinstance(media, (tuple, list)) and media else media
         if not isinstance(media_path, str) or not media_path:
             return {"error": f"Buzz media send failed: invalid media descriptor {index + 1}/{total}",
                     "sent_message_ids": message_ids}
-        if not os.path.exists(media_path):
+        if not await asyncio.to_thread(os.path.exists, media_path):
             return {"error": f"Buzz media send failed: media file {index + 1}/{total} was not found",
                     "sent_message_ids": message_ids}
         is_voice = isinstance(media, (tuple, list)) and len(media) > 1 and bool(media[1])
@@ -634,7 +634,7 @@ async def _send_live_buzz_media(adapter, chat_id, message, media_files, *, threa
             )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- preserve prior native receipts for any adapter failure
             return {"error": f"Buzz media send failed after {index}/{total} files: {_bounded_send_error(exc)}",
                     "sent_message_ids": message_ids}
         if not result.success or not result.message_id:

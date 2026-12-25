@@ -786,12 +786,12 @@ def _stop_daemons(daemons, *, switching: bool = False) -> None:
 
 def _left_daemon_refusal(env: dict) -> Optional[str]:
     """Why this call may not use its daemon: a backend switch left it running, as another origin's."""
-    import psutil
-
     daemon = daemon_identity(env)
     pid = _left_daemons.get(daemon)
     if pid is None:
         return None
+    import psutil  # health: allow PLC0415 -- do not load psutil unless a left daemon PID needs checking
+
     if _published_daemon_pid(env) == pid and psutil.pid_exists(pid):
         return (f"The browser-harness daemon '{daemon[-1]}' (pid {pid}) was not started by this Hermes, so the "
                 "browser switch left it running and it still drives the previous browser. Stop that daemon, "

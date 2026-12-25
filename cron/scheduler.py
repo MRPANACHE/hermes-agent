@@ -2640,7 +2640,7 @@ def _run_admitted_scheduled_recoveries(*, adapters=None, loop=None, verbose=Fals
                             extra_prompt=extra_prompt,
                             preserve_next_run_at=job.get("next_run_at"))
                 processed += 1
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- one failed recovery must not stop other admitted jobs
             logger.warning("Scheduled recovery %s not dispatched: %s", failure_id, exc)
     return processed
 
@@ -2783,7 +2783,7 @@ def _record_fire_ownership_lost(
     if fire_owner is not None and heartbeat_fire_claim(job_id, expected_owner=fire_owner):
         mark_job_run(
             job_id, False, _OWNERSHIP_LOST_INTERRUPTED, expected_fire_owner=fire_owner,
-            **({"ladder_rung": True} if is_retry_run(job) else {}),
+            ladder_rung=is_retry_run(job),
             **_recovery_mark_kwargs(job),
         )
         finish_execution(execution_id, success=False, error=_OWNERSHIP_LOST_INTERRUPTED)

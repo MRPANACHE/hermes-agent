@@ -7,7 +7,10 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli.config import atomic_config_write
 from hermes_cli.kanban_db_dispatch import _process_fingerprint
-from tests.hermes_cli.test_kanban_hard_run_limits import board, card, hits
+from tests.hermes_cli import test_kanban_hard_run_limits as fixtures
+from tests.hermes_cli.test_kanban_hard_run_limits import card, hits
+
+board = fixtures.board
 
 
 def blocked(conn, kind='transient'):

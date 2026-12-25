@@ -20,7 +20,7 @@ from contextlib import contextmanager, closing
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, NoReturn, Optional
 
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
@@ -206,7 +206,7 @@ def recovery_lineage_snapshot(conn: sqlite3.Connection, task_id: str) -> dict[st
     """
     conn.row_factory = sqlite3.Row
 
-    def deny(reason: str) -> None:
+    def deny(reason: str) -> NoReturn:
         raise ValueError(reason)
 
     task = conn.execute(

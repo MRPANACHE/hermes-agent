@@ -880,23 +880,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 marked.append(_sk)
         return marked
 
-    def _restart_notification_allowed(self, platform: Platform) -> bool:
-        """False when the platform config sets ``gateway_restart_notification=false``."""
-        platform_cfg = self.config.platforms.get(platform)
-        return platform_cfg is None or bool(platform_cfg.gateway_restart_notification)
-
-    def _notice_allowed(self, platform: Platform, what: str, platform_cfg=None) -> bool:
-        """``_restart_notification_allowed`` with the INFO suppression line for shutdown notices.
-        ``platform_cfg`` is a SERVED profile's own platform entry; ``self.config`` is the launch profile's."""
-        allowed = (self._restart_notification_allowed(platform) if platform_cfg is None
-                   else bool(platform_cfg.gateway_restart_notification))
-        if allowed:
-            return True
-        logger.info(
-            "Shutdown notification suppressed for %s: %s has gateway_restart_notification=false", what, platform.value,
-        )
-        return False
-
     async def _notify_interrupted_cron_jobs(self, job_ids) -> int:
         """Tell the owner of each just-interrupted cron job that its run died; returns notices sent.
 
@@ -984,36 +967,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if not _parsed:
             return None
         return None, _parsed["platform"], _parsed["chat_id"], _parsed.get("thread_id"), _parsed.get("profile")
-
-    async def _send_shutdown_notice(
-        self, adapter, chat_id: str, msg: str, kind: str, platform_str: str, **send_kwargs
-    ) -> bool:
-        """Send one shutdown notice; True when delivered. Failures are debug-logged, never raised."""
-        where = "home channel " if kind == "home channel" else ""
-        fail_fmt = f"Failed to send shutdown notification to {where}%s:%s: %s"
-        if not await self._send_notice_logged(adapter, chat_id, msg, platform_str, fail_fmt, **send_kwargs):
-            return False
-        logger.info("Sent shutdown notification to %s %s:%s", kind, platform_str, chat_id)
-        return True
-
-    @staticmethod
-    async def _send_notice_logged(
-        adapter, chat_id: str, msg: str, platform_str: str, fail_fmt: str, raise_fmt: Optional[str] = None, **kw
-    ) -> bool:
-        """``adapter.send`` whose failure is debug-logged as ``fmt % (platform, chat, error)`` — ``fail_fmt``
-        for success=False, ``raise_fmt`` (default ``fail_fmt``) for a raise; True only on a delivered send.
-        Every shutdown notice races live turns, so it always carries the interim marker (#98432)."""
-        from gateway.run import _interim_metadata
-        kw["metadata"] = _interim_metadata(kw.get("metadata"))
-        try:
-            result = await adapter.send(chat_id, msg, **kw)
-        except Exception as e:
-            logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, e)
-            return False
-        if _send_failed(result):
-            logger.debug(fail_fmt, platform_str, chat_id, _send_error(result))
-            return False
-        return True
 
     async def _notify_active_sessions_of_shutdown(self) -> None:
         """Send shutdown/restart notifications to active chats and home channels.

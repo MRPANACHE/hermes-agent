@@ -1073,7 +1073,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         See #74999.
         """
         safe_path = self.validate_media_delivery_path(image_path)
-        if safe_path is None or not Path(safe_path).is_file():
+        if safe_path is None or not await asyncio.to_thread(Path(safe_path).is_file):
             return SendResult(success=False, error="Image attachment is unavailable")
         return await self._send_file_attachment(
             chat_id, Path(safe_path), caption=caption, reply_to=reply_to, metadata=metadata, probe=False
@@ -2015,7 +2015,7 @@ async def _standalone_send(
     for media in media_files or []:
         media_path = media[0] if isinstance(media, (list, tuple)) and media else media
         safe_path = BasePlatformAdapter.validate_media_delivery_path(str(media_path))
-        if safe_path is None or not Path(safe_path).is_file():
+        if safe_path is None or not await asyncio.to_thread(Path(safe_path).is_file):
             return send_error("Buzz image attachment is unavailable")
         args += ["--file", safe_path]
     try:
@@ -2191,7 +2191,7 @@ def _resolve_buzz_event_read_adapter() -> Optional[BuzzAdapter]:
             return None
         profile = get_session_env("HERMES_SESSION_PROFILE", "").strip() or None
         adapter = runner._authorization_adapter(Platform("buzz"), profile=profile)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- tool availability must fail closed on every profile resolver error
         return None
     if not isinstance(adapter, BuzzAdapter) or not adapter.is_connected:
         return None
@@ -2232,7 +2232,7 @@ def _resolve_buzz_current_channel() -> Optional[tuple[BuzzAdapter, str]]:
         if not channel:
             return None
         adapter = _resolve_buzz_event_read_adapter()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- never guess a channel when the session binding cannot be read
         return None
     if adapter is None or channel not in adapter._channel_state:
         return None
@@ -2270,9 +2270,7 @@ async def _handle_buzz_send_image(args: dict, **_kwargs) -> str:
             "Buzz accepted the image but returned no native event ID; "
             "delivery outcome is unknown"
         )
-        response["error"] = "; ".join(
-            value for value in (response.get("error"), receipt_error) if value
-        )
+        response["error"] = f"{result.error}; {receipt_error}" if result.error else receipt_error
     elif not result.success and not result.error:
         response["error"] = "Buzz image delivery failed"
     return json.dumps(response, ensure_ascii=False, separators=(",", ":"))

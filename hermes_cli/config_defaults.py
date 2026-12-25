@@ -1822,14 +1822,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
         # not own notification subscriptions to avoid an idle five-second board probe.
         "notify_in_gateway": True,
-        # Run the dispatcher inside the gateway process (~300µs per idle tick). False only if you
-        # run it as a separate unit or don't want the gateway spawning workers.
-        "dispatch_in_gateway": True,
-        # Assignee-scoped compatibility route; never fallback after ambiguous owner admission.
-        "worker_transport": "gateway",  # gateway | cli (older release or no gateway)
-        # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
-        # sdlc-review skill. Disable where every review is done manually from the dashboard.
-        "review_dispatch": True,
+        "dispatch_in_gateway": True,  # False for a separate dispatcher or no gateway worker spawns.
+        "worker_transport": "gateway",  # Assignee-scoped: gateway | cli; never retry ambiguous admission.
+        "review_dispatch": True,  # Auto-claim review tasks with sdlc-review; disable for manual review.
         # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
         "dispatch_interval_seconds": 60,
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
