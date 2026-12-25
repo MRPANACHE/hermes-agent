@@ -27,7 +27,7 @@ import pytest
 
 import hermes_cli.gateway as gw
 import hermes_cli.profiles
-import hermes_cli.update_cmd_fleet as update_cmd_fleet
+from hermes_cli import update_cmd_fleet
 from hermes_cli.gateway import (
     _locate_launchd_gateway_service,
     _probe_launchd_domain_for_label,
