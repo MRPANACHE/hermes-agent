@@ -88,3 +88,26 @@ def test_delete_default_board_is_refused(client):
     r = client.delete("/api/plugins/kanban/boards/default")
     assert r.status_code == 400
     assert "default" in r.json()["detail"]
+
+
+def test_list_boards_separates_unreadable_from_empty(client):
+    for slug in ("broken", "empty", "missing"):
+        client.post("/api/plugins/kanban/boards", json={"slug": slug})
+    broken, missing = kb.kanban_db_path(board="broken"), kb.kanban_db_path(board="missing")
+    for path in (broken, missing):
+        for sidecar in ("-wal", "-shm"):
+            Path(f"{path}{sidecar}").unlink(missing_ok=True)
+    missing.unlink()
+    garbage = b"not a sqlite database " * 8
+    broken.write_bytes(garbage)
+    kb._INITIALIZED_PATHS.clear()
+
+    r = client.get("/api/plugins/kanban/boards")
+
+    assert r.status_code == 200, r.text
+    listed = {b["slug"]: (b["counts"], b["total"], b["unreadable"], b["missing"]) for b in r.json()["boards"]}
+    assert listed["broken"] == ({}, None, "DatabaseError", False)
+    assert listed["empty"] == listed["default"] == ({}, 0, None, False)
+    assert listed["missing"] == ({}, 0, None, True)
+    assert broken.read_bytes() == garbage
+    assert not missing.exists()

@@ -738,6 +738,7 @@ export const ko: Translations = {
       "보드 '{name}'을(를) 보관하시겠습니까? 보드는 boards/_archived/로 이동되어 나중에 복구할 수 있습니다. 이 보드의 작업은 더 이상 UI 어디에도 나타나지 않습니다.",
     archiveBoardTitle: "이 보드 보관",
     boardSwitcherHint: "보드를 사용하면 관련 없는 작업 흐름을 분리할 수 있습니다",
+    boardUnreadable: "읽을 수 없음",
     taskCreatedWarning: "작업이 생성되었지만: ",
     moveFailed: "이동 실패: ",
     bulkFailed: "일괄 처리: ",

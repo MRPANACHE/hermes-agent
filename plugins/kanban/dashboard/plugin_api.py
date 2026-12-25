@@ -37,6 +37,7 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
+from hermes_cli.kanban_boards import board_db_state
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
 
 log = logging.getLogger(__name__)
@@ -1447,18 +1448,6 @@ def _project_names() -> Callable[[Optional[str], Optional[str]], tuple[Optional[
     return lookup
 
 
-def _board_counts(slug: str) -> dict[str, int]:
-    """``{status: count}`` for a board; ``{}`` on a missing/empty DB."""
-    try:
-        if not kanban_db.kanban_db_path(board=slug).exists():
-            return {}
-        with closing(kbc.connect(board=slug)) as conn:
-            rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
-            return {r["status"]: int(r["n"]) for r in rows}
-    except Exception:
-        return {}
-
-
 def _default_workspace_kind(board: dict[str, Any]) -> str:
     """Recommend a non-destructive task workspace from board metadata."""
     workdir = str(board.get("default_workdir") or "").strip()
@@ -1504,10 +1493,11 @@ def list_boards(include_archived: bool = Query(False)):
     project_name = _project_names()
     for b in boards:
         b["is_current"] = (b["slug"] == current)
-        b["counts"] = _board_counts(b["slug"])
+        b.update(board_db_state(b["slug"]))
         # Live cards only — archived tasks are hidden from every default board view,
         # so counting them in the switcher badge would visibly disagree.
-        b["total"] = sum(n for status, n in b["counts"].items() if status != "archived")
+        b["total"] = None if b["unreadable"] else sum(
+            n for status, n in b["counts"].items() if status != "archived")
         b["default_workspace_kind"] = _default_workspace_kind(b)
         pid = b["project_id"] = b.get("project_id") or None
         b["project_name"], b["project_owner_missing"] = project_name(pid, b.get("project_profile"))

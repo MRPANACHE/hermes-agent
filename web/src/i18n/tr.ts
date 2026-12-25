@@ -739,6 +739,7 @@ export const tr: Translations = {
       "'{name}' panosu arşivlensin mi? boards/_archived/ dizinine taşınacak, böylece daha sonra kurtarabilirsiniz. Bu panodaki görevler artık UI'nin hiçbir yerinde görünmeyecek.",
     archiveBoardTitle: "Bu panoyu arşivle",
     boardSwitcherHint: "Panolar, ilgisiz iş akışlarını ayırmanızı sağlar",
+    boardUnreadable: "okunamıyor",
     taskCreatedWarning: "Görev oluşturuldu, ancak: ",
     moveFailed: "Taşıma başarısız: ",
     bulkFailed: "Toplu: ",
