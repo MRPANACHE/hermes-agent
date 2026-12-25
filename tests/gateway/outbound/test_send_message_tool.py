@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import sys
 from types import ModuleType, SimpleNamespace
@@ -190,6 +191,36 @@ def _install_telegram_mock(monkeypatch, bot):
 
 
 class TestSendMessageTool:
+    @pytest.mark.parametrize("caption", ["", "Photo set for review"])
+    def test_buzz_media_tag_reaches_native_send(self, caption, tmp_path):
+        from gateway.platforms.base import BasePlatformAdapter
+
+        image = tmp_path / "photo.jpg"
+        image.write_bytes(b"image bytes")
+        platform = Platform("buzz")
+        pconfig = SimpleNamespace(enabled=True, extra={})
+        config = SimpleNamespace(
+            platforms={platform: pconfig},
+            get_home_channel=lambda _platform: None,
+        )
+        message = f"MEDIA:{image}" + (f" {caption}" if caption else "")
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.resolve_send_target", return_value=("channel", None, None)), \
+             patch.object(BasePlatformAdapter, "filter_media_delivery_paths", return_value=[(str(image), False)]), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True, "message_id": "event-photo"})) as send_mock, \
+             patch("gateway.mirror.mirror_to_session", return_value=False):
+            result = json.loads(send_message_tool({
+                "action": "send", "target": "buzz:channel", "message": message,
+            }))
+
+        assert result == {"success": True, "message_id": "event-photo"}
+        send_mock.assert_awaited_once_with(
+            platform, pconfig, "channel", caption, thread_id=None,
+            media_files=[(str(image), False)], force_document=False,
+        )
+
     def test_ntfy_topic_target_bypasses_channel_directory(self):
         ntfy_platform = Platform("ntfy")
         ntfy_cfg = SimpleNamespace(enabled=True, token=None, extra={"topic": "hermes-in"})
@@ -409,6 +440,36 @@ class TestSendTelegramMediaDelivery:
 
         assert "error" in result
         bot.send_message.assert_not_awaited()
+
+    def test_media_failure_traceback_redacts_private_error_details(self, monkeypatch, tmp_path, caplog):
+        private_path = tmp_path / "private-media-path" / "secret-document.txt"
+        private_path.parent.mkdir()
+        private_path.write_text("test")
+        secret_url = "https://telegram.example/botSECRET/sendDocument?token=URLSECRET"
+        failure = FileNotFoundError(f"[Errno 2] No such file or directory: '{private_path}' {secret_url}")
+
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        bot.send_photo = AsyncMock()
+        bot.send_video = AsyncMock()
+        bot.send_voice = AsyncMock()
+        bot.send_audio = AsyncMock()
+        bot.send_document = AsyncMock(side_effect=failure)
+        _install_telegram_mock(monkeypatch, bot)
+
+        with caplog.at_level(logging.ERROR, logger="plugins.platforms.telegram.standalone"):
+            asyncio.run(_send_telegram(
+                "token", "12345", "", media_files=[(str(private_path), False)], force_document=True,
+            ))
+
+        rendered = caplog.text
+        assert "Telegram media upload failed" in rendered
+        assert "RuntimeError: Telegram media upload failed" in rendered
+        assert "Traceback (most recent call last)" in rendered
+        assert str(private_path) not in rendered
+        assert secret_url not in rendered
+        assert "botSECRET" not in rendered
+        assert "URLSECRET" not in rendered
 
 
 # ---------------------------------------------------------------------------
@@ -1369,6 +1430,18 @@ class _FakePlatform:
         self.value = value
 
 
+def _existing_buzz_media(tmp_path):
+    paths = [tmp_path / name for name in ("one.jpg", "two.jpg")]
+    for path in paths:
+        path.write_bytes(b"disposable image fixture")
+    return [(str(path), False) for path in paths]
+
+
+class _NativeBuzzAdapter(SimpleNamespace):
+    async def send_image_file(self, *args, **kwargs):
+        return await self.image_delivery(*args, **kwargs)
+
+
 class TestSendViaAdapterStandaloneFallback:
     """Coverage for the out-of-process plugin-platform send path.
 
@@ -1389,6 +1462,42 @@ class TestSendViaAdapterStandaloneFallback:
             adapter_factory=lambda cfg: None,
             check_fn=lambda: True,
             standalone_sender_fn=send_fn,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("caption", ["", "Photo set for review"])
+    async def test_buzz_media_only_and_captioned_route_before_non_media_guard(self, caption):
+        platform = Platform("buzz")
+        media = [("/safe/photo.jpg", False)]
+        native_result = {"success": True, "message_id": "event-photo", "message_ids": ["event-photo"]}
+        with patch("gateway.outbound.send._send_via_adapter", new=AsyncMock(return_value=native_result)) as send:
+            result = await _send_to_platform(
+                platform, SimpleNamespace(extra={}), "channel", caption,
+                media_files=media,
+            )
+        assert result == native_result
+        send.assert_awaited_once_with(
+            platform, SimpleNamespace(extra={}), "channel", caption,
+            thread_id=None, media_files=media, force_document=False, live=(None, None),
+        )
+
+    @pytest.mark.asyncio
+    async def test_buzz_image_only_with_registered_length_limit(self):
+        platform = Platform("buzz")
+        media = [("/safe/photo.jpg", False)]
+        native_result = {"success": True, "message_id": "event-photo"}
+        entry = self._make_entry(None)
+        entry.name = "buzz"
+        entry.max_message_length = 4000
+        with patch("gateway.platform_registry.platform_registry.get", return_value=entry), \
+             patch("gateway.outbound.send._send_via_adapter", new=AsyncMock(return_value=native_result)) as send:
+            result = await _send_to_platform(
+                platform, SimpleNamespace(extra={}), "channel", "", media_files=media,
+            )
+        assert result == native_result
+        send.assert_awaited_once_with(
+            platform, SimpleNamespace(extra={}), "channel", "",
+            thread_id=None, media_files=media, force_document=False, live=(None, None),
         )
 
     @pytest.mark.asyncio
@@ -1421,6 +1530,129 @@ class TestSendViaAdapterStandaloneFallback:
         assert recorded["chat_id"] == "alerts-channel"
         assert recorded["content"] == "done"
         assert recorded["metadata"] == {"publish_topic": "alerts-channel"}
+
+    @pytest.mark.asyncio
+    async def test_buzz_media_uses_current_profile_and_native_file_receipts(self, monkeypatch, tmp_path):
+        from gateway.outbound.send import _send_via_adapter
+
+        platform = Platform("buzz")
+        adapter = _NativeBuzzAdapter(
+            send=AsyncMock(),
+            image_delivery=AsyncMock(side_effect=[
+                SimpleNamespace(success=True, message_id="event-one", error=None),
+                SimpleNamespace(success=True, message_id="event-two", error=None),
+            ]),
+        )
+        resolved = []
+
+        def resolve(requested_platform, *, profile=None):
+            resolved.append((requested_platform, profile))
+            return adapter
+
+        runner = SimpleNamespace(
+            adapters={platform: SimpleNamespace(send=AsyncMock())},
+            _authorization_adapter=resolve,
+        )
+        fake_gateway_run = ModuleType("gateway.run")
+        fake_gateway_run._gateway_runner_ref = lambda: runner
+        monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
+        monkeypatch.setattr(
+            "gateway.session_context.get_session_env",
+            lambda name, default="": "emma" if name == "HERMES_SESSION_PROFILE" else default,
+        )
+
+        result = await _send_via_adapter(
+            platform, SimpleNamespace(extra={}), "channel", "Caption",
+            thread_id="reply-event",
+            media_files=_existing_buzz_media(tmp_path),
+        )
+
+        assert result == {
+            "success": True, "message_id": "event-two",
+            "message_ids": ["event-one", "event-two"],
+            "media_delivered": True,
+        }
+        assert resolved == [(platform, "emma")]
+        assert [call.kwargs["caption"] for call in adapter.image_delivery.await_args_list] == [
+            "Caption", None,
+        ]
+        assert all(call.kwargs["reply_to"] == "reply-event"
+                   for call in adapter.image_delivery.await_args_list)
+        adapter.send.assert_not_awaited()
+        runner.adapters[platform].send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_buzz_media_failure_never_reports_success(self, monkeypatch, tmp_path):
+        from gateway.outbound.send import _send_via_adapter
+
+        platform = Platform("buzz")
+        adapter = _NativeBuzzAdapter(image_delivery=AsyncMock(side_effect=[
+            SimpleNamespace(success=True, message_id="event-one", error=None),
+            SimpleNamespace(success=False, message_id=None, error="upload rejected"),
+        ]))
+        runner = SimpleNamespace(_authorization_adapter=lambda *_args, **_kwargs: adapter)
+        fake_gateway_run = ModuleType("gateway.run")
+        fake_gateway_run._gateway_runner_ref = lambda: runner
+        monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
+        monkeypatch.setattr(
+            "gateway.session_context.get_session_env",
+            lambda name, default="": "emma" if name == "HERMES_SESSION_PROFILE" else default,
+        )
+
+        result = await _send_via_adapter(
+            platform, SimpleNamespace(extra={}), "channel", "Caption",
+            media_files=_existing_buzz_media(tmp_path),
+        )
+        assert result == {
+            "error": "Buzz media send failed after 1/2 files: upload rejected",
+            "sent_message_ids": ["event-one"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_buzz_later_media_exception_preserves_prior_event_id(self, monkeypatch, tmp_path):
+        from gateway.outbound.send import _send_via_adapter
+
+        platform = Platform("buzz")
+        adapter = _NativeBuzzAdapter(image_delivery=AsyncMock(side_effect=[
+            SimpleNamespace(success=True, message_id="event-one", error=None),
+            RuntimeError("upload failed"),
+        ]))
+        runner = SimpleNamespace(_authorization_adapter=lambda *_args, **_kwargs: adapter)
+        fake_gateway_run = ModuleType("gateway.run")
+        fake_gateway_run._gateway_runner_ref = lambda: runner
+        monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
+        monkeypatch.setattr(
+            "gateway.session_context.get_session_env",
+            lambda name, default="": "emma" if name == "HERMES_SESSION_PROFILE" else default,
+        )
+
+        result = await _send_via_adapter(
+            platform, SimpleNamespace(extra={}), "channel", "Caption",
+            media_files=_existing_buzz_media(tmp_path),
+        )
+        assert result == {
+            "error": "Buzz media send failed after 1/2 files: upload failed",
+            "sent_message_ids": ["event-one"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_buzz_missing_profile_adapter_does_not_fall_back(self, monkeypatch):
+        from gateway.outbound.send import _send_via_adapter
+
+        platform = Platform("buzz")
+        runner = SimpleNamespace(_authorization_adapter=lambda *_args, **_kwargs: None)
+        fake_gateway_run = ModuleType("gateway.run")
+        fake_gateway_run._gateway_runner_ref = lambda: runner
+        monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
+        monkeypatch.setattr(
+            "gateway.session_context.get_session_env",
+            lambda name, default="": "emma" if name == "HERMES_SESSION_PROFILE" else default,
+        )
+        result = await _send_via_adapter(
+            platform, SimpleNamespace(extra={}), "channel", "Caption",
+            media_files=[("/safe/one.jpg", False)],
+        )
+        assert result == {"error": "No live Buzz adapter for the current profile"}
 
 
     @pytest.mark.asyncio

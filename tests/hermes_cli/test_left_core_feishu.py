@@ -208,14 +208,23 @@ def test_the_default_installer_skips_feishu_the_left_core_migration_placed(tmp_p
                                         for name in ("feishu", "platforms/feishu", "feishu-platform"))],
                          ids=["feishu-pending", "disabled-feishu", "disabled-platforms/feishu", "disabled-feishu-platform"])
 def test_feishu_credentials_never_name_the_hermes_tag_override(tmp_path, monkeypatch, config):
-    """The real catalog's ``hermes-tag`` requires ``FEISHU_APP_ID``/``FEISHU_APP_SECRET``. Those credentials are
+    """The ``hermes-tag`` override requires ``FEISHU_APP_ID``/``FEISHU_APP_SECRET``. Those credentials are
     Feishu's: a home whose feishu plugin is not there yet is not told 'hermes-tag' is missing (the left-core
     install serves them and reports its own outcome, as core's bundled Feishu served them), and neither is one
     that turned Feishu off under any of its names (hermes-tag extends the Feishu adapter, so it is no substitute)."""
     import hermes_cli.plugin_catalog as catalog
     from hermes_cli import catalog_platforms
     home = _home(tmp_path, env=_CREDS, config=config)
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir()
+    (catalog_dir / "hermes-tag.yaml").write_text(
+        "name: hermes-tag\nrepo: https://example.invalid/fixture\n"
+        f"sha: '{'a' * 40}'\ncategory: platform\n"
+        "capabilities:\n  requires_env: [FEISHU_APP_ID, FEISHU_APP_SECRET]\n",
+        encoding="utf-8",
+    )
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(catalog, "get_catalog_dir", lambda: catalog_dir)
     monkeypatch.setattr(catalog, "fetch_live_catalog", lambda **kwargs: None)
     assert "hermes-tag" in {entry.name for entry in catalog.load_catalog()}
     assert "hermes-tag" not in {entry.name for entry in catalog_platforms.pending_entries(home)}

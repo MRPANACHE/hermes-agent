@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_cli.goals import rotation
+from hermes_cli.goals.judge_errors import judge_error_reason
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
 from hermes_time import safe_strftime
 from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
@@ -982,8 +983,7 @@ def judge_goal(
     *,
     timeout: Optional[float] = None,
     subgoals: Optional[list[str]] = None,
-    contract: Optional[GoalContract] = None,
-    progress_state: Optional[GoalState] = None,
+    contract: Optional[GoalContract] = None, exact_goal: bool = False, progress_state: Optional[GoalState] = None,
 ) -> tuple[str, str, bool, Optional[dict[str, Any]], bool]:
     """Ask the auxiliary model whether the goal is satisfied.
 
@@ -1009,7 +1009,7 @@ def judge_goal(
     # block as extra criteria so the judge sees a single source of truth.
     clean_subgoals = [s.strip() for s in (subgoals or []) if s and s.strip()]
     common = dict(
-        goal=_truncate(goal, 2000),
+        goal=goal if exact_goal else _truncate(goal, 2000),
         response=report_excerpt(last_response, _JUDGE_RESPONSE_SNIPPET_CHARS),
         current_time=safe_strftime(datetime.now(tz=UTC).astimezone(), "%Y-%m-%d %H:%M:%S %Z"),
     )
@@ -1039,7 +1039,7 @@ def judge_goal(
         return "continue", f"goal_judge auxiliary client unavailable: {exc}", False, None, True
     except Exception as exc:
         logger.info("goal judge: API call failed (%s) — falling through to continue", exc)
-        return "continue", f"judge error: {type(exc).__name__}", False, None, True
+        return "continue", judge_error_reason(exc), False, None, True
 
     verdict, reason, parse_failed, wait_directive = _parse_judge_response(raw)
     if progress_state is not None and not parse_failed:

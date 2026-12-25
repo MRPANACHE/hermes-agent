@@ -28,6 +28,7 @@ from agent.credential_pool.entries import (
     STATUS_DEAD,
     STATUS_EXHAUSTED,
     STATUS_OK,
+    STRATEGY_MOST_REMAINING,
     PooledCredential,
     _codex_entry_tracks_singleton,
     _exhausted_until,
@@ -1339,6 +1340,104 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         return False
 
     # ---- selection ---------------------------------------------------------
+
+    def select(self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None) -> Optional[PooledCredential]:
+        if self.provider == "openai-codex" and self._strategy == STRATEGY_MOST_REMAINING:
+            return self._select_codex_most_remaining(model=model, endpoint_url=endpoint_url)
+        return super().select(model=model, endpoint_url=endpoint_url)
+
+    @staticmethod
+    def _codex_quota_rank(
+        snapshot: Optional[dict[str, Optional[float]]],
+    ) -> Optional[tuple[int, float]]:
+        """Rank a Codex quota snapshot without mistaking unknown for empty.
+
+        Known usable quota outranks an indeterminate probe. A known fully-used
+        account is excluded. Within the usable group the worst (bottleneck)
+        window dominates, with short-window capacity as a deterministic tie
+        breaker.
+        """
+        if not isinstance(snapshot, dict):
+            return None
+        worst_used = snapshot.get("worst_used_percent")
+        if not isinstance(worst_used, (int, float)):
+            return None
+        if float(worst_used) >= 100.0:
+            return (0, 0.0)
+        bottleneck_remaining = max(0.0, 100.0 - float(worst_used))
+        primary_used = snapshot.get("primary_used_percent")
+        primary_remaining = (
+            max(0.0, 100.0 - float(primary_used))
+            if isinstance(primary_used, (int, float))
+            else bottleneck_remaining
+        )
+        return (2, bottleneck_remaining * 1000.0 + primary_remaining)
+
+    def _select_codex_most_remaining(
+        self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None,
+    ) -> Optional[PooledCredential]:
+        """Select the Codex account with the most live subscription quota.
+
+        Usage probes run outside ``self._lock`` because each may perform an
+        upstream HTTP request. The probe helper caches results for five minutes,
+        making this safe on the gateway's hot path without turning local call
+        counts into a false proxy for real subscription capacity.
+        """
+        from hermes_cli.auth_codex import _codex_pool_route_base_url
+
+        with self._lock:
+            available, pending_refresh = self._available_entries(clear_expired=True, refresh=True, model=model)
+        if pending_refresh:
+            self._refresh_pending_entries(pending_refresh)
+            with self._lock:
+                available, _ = self._available_entries(clear_expired=True, model=model)
+        available = _serving(available, endpoint_url)
+
+        probes: dict[str, tuple[str, Optional[dict[str, Optional[float]]]]] = {}
+        for entry in available:
+            try:
+                snapshot = auth_mod._probe_codex_quota_snapshot(
+                    entry.access_token,
+                    base_url=_codex_pool_route_base_url(entry.base_url),
+                )
+            except Exception:
+                logger.debug("Codex quota ranking probe failed for pool entry %s", entry.id, exc_info=True)
+                snapshot = None
+            probes[entry.id] = (entry.access_token, snapshot)
+
+        # Record the pick in one store transaction, like the other strategies (``_select_under_lock``).
+        with self._lock:
+            synced = contextlib.nullcontext() if self._store_seen is None else self._store_synced(counters=True)
+            with synced:
+                return self._pick_most_remaining(probes, model=model, endpoint_url=endpoint_url)
+
+    def _pick_most_remaining(
+        self, probes: dict[str, tuple[str, Optional[dict[str, Optional[float]]]]], *,
+        model: Optional[str], endpoint_url: Optional[str],
+    ) -> Optional[PooledCredential]:
+        current, _ = self._available_entries(model=model)
+        current = _serving(current, endpoint_url)
+        ranked: list[tuple[int, float, int, PooledCredential]] = []
+        for entry in current:
+            probed_token, snapshot = probes.get(entry.id, ("", None))
+            if probed_token != entry.access_token:
+                snapshot = None
+            quota_rank = self._codex_quota_rank(snapshot)
+            if quota_rank == (0, 0.0):
+                continue
+            # An indeterminate account remains a fail-open fallback, but never
+            # outranks an account with confirmed free quota.
+            rank_group, score = (1, 0.0) if quota_rank is None else quota_rank
+            ranked.append((rank_group, score, -entry.priority, entry))
+
+        if not ranked:
+            self._current_id = None
+            self._log_no_available_entries()
+            return None
+
+        self._last_no_entries_log_at = None
+        self._unmatched_rotation_streak = 0
+        return self._record_pick(max(ranked, key=lambda item: item[:3])[3], current)
 
     def _refresh_pending_entries(self, pending: list[PooledCredential]) -> None:
         """Refresh deferred single-use-token entries OUTSIDE the pool lock.

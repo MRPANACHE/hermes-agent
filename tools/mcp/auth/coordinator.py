@@ -1397,9 +1397,12 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         except StopAsyncIteration:
             self._persist_oauth_metadata_if_changed()
         finally:
-            if resource_lock_released:
-                with anyio.CancelScope(shield=True):
+            # Close the SDK generator here, after balancing its context guard,
+            # so an aborted request cannot retain the OAuth semaphore until GC.
+            with anyio.CancelScope(shield=True):
+                if resource_lock_released:
                     await self.context.lock.acquire()
+                await inner.aclose()
         if retry_after_concurrent_auth:
             yield request
             self._persist_oauth_metadata_if_changed()

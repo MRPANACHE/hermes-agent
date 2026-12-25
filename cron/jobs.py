@@ -294,7 +294,7 @@ def _release_flock(lock_fd) -> None:
 
 
 @contextlib.contextmanager
-def _jobs_lock():
+def _jobs_lock(*, strict: bool = False):
     """Serialize a load_jobs→modify→save_jobs critical section: in-process RLock (parallel tick
     threads) plus a cross-process flock on ``<cron dir>/.jobs.lock`` (gateway vs. CLI writes —
     otherwise a `cron pause` could be clobbered and keep firing). Nested calls in one thread
@@ -303,6 +303,8 @@ def _jobs_lock():
     scheduler."""
     depth = getattr(_jobs_lock_state, "depth", 0)
     if depth:
+        if strict and not getattr(_jobs_lock_state, "cross_process", False):
+            raise RuntimeError("Cron recovery requires the cross-process jobs lock")
         _jobs_lock_state.depth = depth + 1
         try:
             yield
@@ -312,6 +314,7 @@ def _jobs_lock():
 
     with _jobs_file_lock:
         _jobs_lock_state.depth = 1
+        _jobs_lock_state.cross_process = False
         # jobs.json stamp as of this section's load_jobs(): lets _save_jobs_unlocked skip the
         # shrink-merge parse when the file provably hasn't changed. Reset on entry/exit so stale
         # stamps from unlocked loads or prior sections can never suppress a needed merge.
@@ -323,7 +326,9 @@ def _jobs_lock():
                 ensure_dirs()
                 lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8-sig")
                 lock_fd.seek(0)
-                if _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS) is False:
+                acquired = _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS)
+                _jobs_lock_state.cross_process = acquired is True
+                if acquired is False:
                     logger.error(
                         "Timed out after %.0fs waiting for the cron "
                         "jobs lock (%s) — another process is holding "
@@ -338,12 +343,15 @@ def _jobs_lock():
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only", e)
             try:
+                if strict and not _jobs_lock_state.cross_process:
+                    raise RuntimeError("Cron recovery requires the cross-process jobs lock")
                 yield
             finally:
                 if lock_fd is not None:
                     _release_flock(lock_fd)
         finally:
             _jobs_lock_state.depth = 0
+            _jobs_lock_state.cross_process = False
             _jobs_lock_state.load_stamp = None
 
 
@@ -2508,6 +2516,7 @@ def mark_job_run(
     status: Optional[str] = None,
     *,
     expected_fire_owner: Optional[str] = None,
+    preserve_next_run_at: Optional[str] = None,
     execution_id: Optional[str] = None,
     model_unreachable: bool = False,
     storage_busy: bool = False,
@@ -2541,14 +2550,18 @@ def mark_job_run(
     def apply(jobs, _i, job):
         if execution_id is not None and execution_id in job.get("canonical_completions", []):
             return True
+        claim = job.get("fire_claim")
         if expected_fire_owner is not None:
-            claim = job.get("fire_claim")
             if not isinstance(claim, dict) or claim.get("by") != expected_fire_owner:
                 logger.warning(
                     "mark_job_run: job_id %s fire claim owner changed; discarding stale completion",
                     job_id)
                 return False
         now = _hermes_now().isoformat()
+        # The recovery claim owns this boundary across worker handoff and shutdown paths.
+        preserved_next = preserve_next_run_at
+        if preserved_next is None and isinstance(claim, dict):
+            preserved_next = claim.get("preserve_next_run_at")
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}
         _record_run_outcome(job, success, error, delivery_error, status, now, silent=silent)
@@ -2563,15 +2576,17 @@ def mark_job_run(
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
-        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
+        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job) and preserved_next is None:
             plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
         else:
             # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)
-        if not success and quota_hold_seconds and not is_terminal_job(job):
+        if not success and quota_hold_seconds and not is_terminal_job(job) and preserved_next is None:
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
         else:
             quota_hold.clear_state(job)
+        if preserved_next is not None and not is_terminal_job(job):
+            job["next_run_at"] = preserved_next
         # A run rewrites all jobs, including legacy failure stamps on idle siblings.
         for stored_job in jobs:
             jobs_error_text.scrub_retained_stamps(stored_job)
@@ -2746,7 +2761,8 @@ def _machine_id() -> str:
 
 def claim_job_for_fire(
     job_id: str, *, claim_ttl_seconds: int = FIRE_CLAIM_TTL_SECONDS, force: bool = False,
-    manual: bool = False, return_job: bool = False, occurrence: Optional[str] = None,
+    manual: bool = False, return_job: bool = False,
+    advance_schedule: bool = True, occurrence: Optional[str] = None,
 ) -> bool | dict[str, Any]:
     """Atomically claim a job for one external 'fire' (multi-machine at-most-once); True iff THIS
     caller won (``CronScheduler.fire_due``: exactly one of N replicas runs a job). Under the
@@ -2799,7 +2815,10 @@ def claim_job_for_fire(
         # Per-acquisition token: a process may legitimately reclaim its own stale lease, and the
         # previous runner must not heartbeat the new claim merely because hostname + PID match.
         job["fire_claim"] = {"at": now.isoformat(), "by": f"{_machine_id()}:{uuid.uuid4().hex}"}
-        undo = extra_fire.claim_slot(job, now, manual_fire, save_manual_undo=manual and return_job)
+        if not advance_schedule:
+            job["fire_claim"]["preserve_next_run_at"] = job.get("next_run_at")
+        undo = extra_fire.claim_slot(job, now, manual_fire, save_manual_undo=manual and return_job,
+                                     advance_schedule=advance_schedule)
         save_jobs(jobs)
         if not return_job:
             return True
