@@ -926,6 +926,12 @@ def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _index_sql(conn: sqlite3.Connection, index: str) -> Optional[str]:
+    """The stored ``CREATE INDEX`` statement, or ``None`` when the index does not exist."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (index,)).fetchone()
+    return row[0] if row else None
+
+
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     return conn.execute(
         f"SELECT name FROM sqlite_master WHERE type='table' AND name='{table}'"
@@ -1010,15 +1016,18 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
 
     _rebuild_drifted_tables(conn)
     from hermes_cli.kanban_db import _dedupe_active_idempotency_keys, _IDEMPOTENCY_KEY_SQL_EXPR
-    if "status" in cols:
+    idempotency_index_sql = (
+        f"CREATE UNIQUE INDEX idx_tasks_idempotency ON tasks({_IDEMPOTENCY_KEY_SQL_EXPR}) "
+        f"WHERE idempotency_key IS NOT NULL AND {_IDEMPOTENCY_KEY_SQL_EXPR} != '' "
+        "AND status != 'archived'"
+    )
+    # Rebuild only a drifted index. Any DDL bumps the schema cookie, which every other
+    # process reads as "migrated externally" and answers with its own full re-init.
+    if "status" in cols and _index_sql(conn, "idx_tasks_idempotency") != idempotency_index_sql:
         with write_txn(conn, allow_nested=True):
             _dedupe_active_idempotency_keys(conn)
             conn.execute("DROP INDEX IF EXISTS idx_tasks_idempotency")
-            conn.execute(
-                f"CREATE UNIQUE INDEX idx_tasks_idempotency ON tasks({_IDEMPOTENCY_KEY_SQL_EXPR}) "
-                f"WHERE idempotency_key IS NOT NULL AND {_IDEMPOTENCY_KEY_SQL_EXPR} != '' "
-                "AND status != 'archived'"
-            )
+            conn.execute(idempotency_index_sql)
 
 
 
