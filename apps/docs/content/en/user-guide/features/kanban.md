@@ -210,6 +210,9 @@ hermes kanban --board atm10-server create "Restart ATM server" --assignee ops
 # Change which board is "current" for subsequent calls.
 hermes kanban boards switch atm10-server
 hermes kanban boards show             # who's active right now?
+# `list` and `show` (both take --json) mark a board DB that cannot be read as
+# unreadable: `total` is null and `unreadable` names the error class. A board
+# without a database file shows "no database yet" (`missing: true`).
 
 # Rename the display name (the slug is immutable — it's the directory name).
 hermes kanban boards rename atm10-server "ATM10 (Prod)"

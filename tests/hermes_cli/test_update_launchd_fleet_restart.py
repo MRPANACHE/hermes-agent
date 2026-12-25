@@ -27,6 +27,7 @@ import pytest
 
 import hermes_cli.gateway as gw
 import hermes_cli.profiles
+from hermes_cli import update_cmd_fleet
 from hermes_cli.gateway import (
     _locate_launchd_gateway_service,
     _probe_launchd_domain_for_label,
@@ -306,6 +307,9 @@ def _fleet(monkeypatch, tmp_path, *, current, labels, located,
     monkeypatch.setattr(
         gw, "wait_for_launchd_gateway_supervision", fake_verify_current
     )
+    # The fleet's PIDs are made up, but a real process on the host can hold one of
+    # them; its identity must not leave that sibling "restart pending".
+    monkeypatch.setattr(update_cmd_fleet, "_signalled_identity", lambda pid: None)
     return rec
 
 

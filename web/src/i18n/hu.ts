@@ -739,6 +739,7 @@ export const hu: Translations = {
       "Archiválod a(z) '{name}' táblát? Áthelyezzük a boards/_archived/ mappába, hogy később visszaállíthasd. A táblán lévő feladatok többé nem jelennek meg sehol az UI-ban.",
     archiveBoardTitle: "Tábla archiválása",
     boardSwitcherHint: "A táblákkal külön tudod választani az egymással nem összefüggő munkafolyamokat",
+    boardUnreadable: "olvashatatlan",
     taskCreatedWarning: "Feladat létrehozva, de: ",
     moveFailed: "Áthelyezés sikertelen: ",
     bulkFailed: "Tömeges: ",

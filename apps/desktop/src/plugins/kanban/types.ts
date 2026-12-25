@@ -153,7 +153,12 @@ export interface BoardMeta {
   name?: null | string
   description?: null | string
   is_current?: boolean
-  total?: number
+  /** Null when the board DB cannot be read. */
+  total?: null | number
+  /** Exception class when the board DB cannot be read, else null. */
+  unreadable?: null | string
+  /** True when the board has no DB file yet (not an error). */
+  missing?: boolean
   /** Board-level project directory new tasks inherit (empty = none). */
   default_workdir?: null | string
   /** Recommended workspace kind derived from default_workdir by the backend
