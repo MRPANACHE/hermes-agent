@@ -15,7 +15,7 @@ import shlex
 import sys
 import threading
 import time
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -167,8 +167,44 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             + self._active_cron_job_count()
             + self._active_api_run_count()
             + self._active_deferred_agent_worker_count()
+            + self._active_kanban_work_count()
             + _active_async_delegation_count()
         )
+
+    def _active_kanban_work_count(self) -> int:
+        return self._active_kanban_dispatch_count() + self._active_kanban_worker_count()
+
+    def _active_kanban_dispatch_count(self) -> int:
+        return max(0, int(getattr(self, "_kanban_dispatch_active_count", 0)))
+
+    def _active_kanban_worker_count(self) -> int:
+        """Count workers owned by this gateway's served profiles, not sibling gateways.
+
+        Unknown owners and unreadable boards remain busy during maintenance.
+        """
+        import sqlite3
+        from hermes_cli import kanban_db as kb
+
+        try:
+            profiles = sorted({getattr(self, "_primary_profile_name", None) or "default",
+                               *(getattr(self, "_served_profile_homes", None) or {})})
+            placeholders = ",".join("?" for _ in profiles)
+            boards = kb.list_boards(include_archived=False)
+            paths = {kb.kanban_db_path(board=board["slug"]).resolve() for board in boards}
+            count = 0
+            for path in paths:
+                if not path.exists():
+                    continue
+                with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+                    count += conn.execute(
+                        "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND "
+                        f"(assignee IN ({placeholders}) OR assignee IS NULL OR assignee = '')",
+                        profiles,
+                    ).fetchone()[0]
+            return count
+        except Exception:
+            logger.warning("Cannot read Kanban work count; keeping gateway busy", exc_info=True)
+            return 1
 
     @staticmethod
     def _running_cron_job_count() -> int:
@@ -746,7 +782,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     # Drain / interrupt
     def _drain_work_counts(self) -> tuple:
-        """``(agents, cron, api, deferred, delegations)`` the drain waits on; a managed-worker turn is a chat turn."""
+        """``(agents, cron, api, deferred, background)``; managed-worker turns count as agents.
+
+        The final slot combines local Kanban workers with async delegations so the
+        tuple contract remains stable for status consumers while both are drained.
+        """
         cron = self._active_cron_job_count()
         with suppress(Exception):  # restart: per profile; a scoped worker of any age outlives it
             from cron.scheduler import get_running_job_details
@@ -755,7 +795,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         return (
             self._running_agent_count() + managed_turn_count(self), cron,
             self._active_api_run_count(), self._active_deferred_agent_worker_count(),
-            _active_async_delegation_count(),
+            self._active_kanban_work_count() + _active_async_delegation_count(),
         )
 
     async def _drain_active_agents(
@@ -787,10 +827,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
         def _still_draining() -> bool:
             now = loop.time()
-            agents, cron, api, deferred, delegations = self._drain_work_counts()
+            agents, cron, api, deferred, _background = self._drain_work_counts()
+            kanban = self._active_kanban_work_count()
+            delegations = _active_async_delegation_count()
             # A killed background delegation is a permanent loss of its result (recovered next boot only as
             # ``outcome unknown``), so it rides the cron floor like cron/api, not the interactive deadline.
-            return bool(((agents or deferred) and now < deadline)
+            return bool(((agents or deferred or kanban) and now < deadline)
                         or ((cron or api or delegations) and now < cron_deadline))
 
         # Both budgets at 0 = an expired deadline (loop unentered), so timed_out still comes from real state.
@@ -837,23 +879,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 await self.async_session_store.mark_resume_pending(_sk, reason)
                 marked.append(_sk)
         return marked
-
-    def _restart_notification_allowed(self, platform: Platform) -> bool:
-        """False when the platform config sets ``gateway_restart_notification=false``."""
-        platform_cfg = self.config.platforms.get(platform)
-        return platform_cfg is None or bool(platform_cfg.gateway_restart_notification)
-
-    def _notice_allowed(self, platform: Platform, what: str, platform_cfg=None) -> bool:
-        """``_restart_notification_allowed`` with the INFO suppression line for shutdown notices.
-        ``platform_cfg`` is a SERVED profile's own platform entry; ``self.config`` is the launch profile's."""
-        allowed = (self._restart_notification_allowed(platform) if platform_cfg is None
-                   else bool(platform_cfg.gateway_restart_notification))
-        if allowed:
-            return True
-        logger.info(
-            "Shutdown notification suppressed for %s: %s has gateway_restart_notification=false", what, platform.value,
-        )
-        return False
 
     async def _notify_interrupted_cron_jobs(self, job_ids) -> int:
         """Tell the owner of each just-interrupted cron job that its run died; returns notices sent.
@@ -942,36 +967,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if not _parsed:
             return None
         return None, _parsed["platform"], _parsed["chat_id"], _parsed.get("thread_id"), _parsed.get("profile")
-
-    async def _send_shutdown_notice(
-        self, adapter, chat_id: str, msg: str, kind: str, platform_str: str, **send_kwargs
-    ) -> bool:
-        """Send one shutdown notice; True when delivered. Failures are debug-logged, never raised."""
-        where = "home channel " if kind == "home channel" else ""
-        fail_fmt = f"Failed to send shutdown notification to {where}%s:%s: %s"
-        if not await self._send_notice_logged(adapter, chat_id, msg, platform_str, fail_fmt, **send_kwargs):
-            return False
-        logger.info("Sent shutdown notification to %s %s:%s", kind, platform_str, chat_id)
-        return True
-
-    @staticmethod
-    async def _send_notice_logged(
-        adapter, chat_id: str, msg: str, platform_str: str, fail_fmt: str, raise_fmt: Optional[str] = None, **kw
-    ) -> bool:
-        """``adapter.send`` whose failure is debug-logged as ``fmt % (platform, chat, error)`` — ``fail_fmt``
-        for success=False, ``raise_fmt`` (default ``fail_fmt``) for a raise; True only on a delivered send.
-        Every shutdown notice races live turns, so it always carries the interim marker (#98432)."""
-        from gateway.run import _interim_metadata
-        kw["metadata"] = _interim_metadata(kw.get("metadata"))
-        try:
-            result = await adapter.send(chat_id, msg, **kw)
-        except Exception as e:
-            logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, e)
-            return False
-        if _send_failed(result):
-            logger.debug(fail_fmt, platform_str, chat_id, _send_error(result))
-            return False
-        return True
 
     async def _notify_active_sessions_of_shutdown(self) -> None:
         """Send shutdown/restart notifications to active chats and home channels.

@@ -268,6 +268,7 @@ def test_bare_cr_runs_scan_in_linear_time(unit, count):
     short = _scan_cpu_seconds("Get-Date" + unit * (count // 8) + "; x")
     long_run = _scan_cpu_seconds("Get-Date" + unit * count + "; x")
     assert long_run < 20 * short, (short, long_run)
+    assert long_run < 2
 
 
 @pytest.mark.parametrize("cmd", [

@@ -247,6 +247,32 @@ def spawned_by_this_process(pid: int) -> bool:
     return tag.spawner_create is None or mine is None or abs(tag.spawner_create - mine) < 2.0
 
 
+def stoppable_spawn(pid: int, purpose: str, *, any_maker: bool = False) -> bool:
+    """Whether this process may stop the ``purpose`` daemon *pid*. Its spawn tag must name this install,
+    and either this process started it or its starter is provably gone (pid free, a zombie, or reused:
+    another create time). ``any_maker`` (an explicit backend switch) drops the second rule, never the first.
+    Fails closed: an untagged daemon (a user's own CLI, another program) is not ours to stop."""
+    import psutil
+
+    try:
+        tag = parse_spawn_tag(psutil.Process(pid).environ().get(SPAWN_ENV_VAR))
+    except (psutil.Error, OSError):
+        return False
+    if tag is None or tag.purpose != purpose or tag.install != install_id():
+        return False
+    if any_maker or tag.spawner_pid == os.getpid():  # our own pid: we started it, or that starter is gone
+        return True
+    try:
+        maker = psutil.Process(tag.spawner_pid)
+        if maker.status() == psutil.STATUS_ZOMBIE:
+            return True
+        return tag.spawner_create is not None and abs(process_birth(maker) - tag.spawner_create) >= 2.0
+    except psutil.NoSuchProcess:  # ZombieProcess included
+        return True
+    except (psutil.Error, OSError):
+        return False
+
+
 # Layer 2 — spawn ledger
 
 

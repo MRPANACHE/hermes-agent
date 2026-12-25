@@ -876,6 +876,7 @@ export const en: Translations = {
       "Archive board '{name}'? It will be moved to boards/_archived/ so you can recover it later. Tasks on this board will no longer appear anywhere in the UI.",
     archiveBoardTitle: "Archive this board",
     boardSwitcherHint: "Boards let you separate unrelated streams of work",
+    boardUnreadable: "unreadable",
     taskCreatedWarning: "Task created, but: ",
     moveFailed: "Move failed: ",
     bulkFailed: "Bulk: ",

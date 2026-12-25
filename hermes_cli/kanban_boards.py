@@ -22,16 +22,31 @@ def _dispatch_boards(args: argparse.Namespace) -> int:
     return handler(args)
 
 
-def _board_task_counts(slug: str) -> dict[str, int]:
-    """``{status: count}`` for a board. Safe to call on an empty DB."""
+def board_db_state(slug: str) -> dict:
+    """``counts`` (``{status: n}``), ``unreadable`` and ``missing`` for a board's DB, shared with
+    the dashboard API. ``unreadable`` is only the exception class: the message can carry paths and
+    file contents. ``missing`` (no file at all) is not an error: a board may have no DB yet."""
+    state: dict = {"counts": {}, "unreadable": None, "missing": False}
     try:
-        if not kb.kanban_db_path(board=slug).exists():
-            return {}
+        path = kb.kanban_db_path(board=slug)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            state["missing"] = True
+            return state
+        path.stat()  # a dangling symlink fails here; connect() would create its target
         with kbc.connect_closing(board=slug) as conn:
             rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
-        return {r["status"]: int(r["n"]) for r in rows}
-    except Exception:
-        return {}
+        state["counts"] = {r["status"]: int(r["n"]) for r in rows}
+    except Exception as exc:  # health: allow BLE001 -- one bad board (any open/migration error) never fails the list
+        state["unreadable"] = type(exc).__name__
+    return state
+
+
+def _add_task_counts(board: dict) -> None:
+    """Add :func:`board_db_state` and ``total`` (``None`` when unreadable) to board metadata."""
+    board.update(board_db_state(board["slug"]))
+    board["total"] = None if board["unreadable"] else sum(board["counts"].values())
 
 
 def _board_slug_arg(args: argparse.Namespace, cmd: str, *, must_exist: bool) -> tuple[Optional[str], int]:
@@ -53,8 +68,7 @@ def _cmd_boards_list(args: argparse.Namespace) -> int:
     current = kb.get_current_board()
     for b in boards:
         b["is_current"] = (b["slug"] == current)
-        b["counts"] = _board_task_counts(b["slug"])
-        b["total"] = sum(b["counts"].values())
+        _add_task_counts(b)
     if _json_out(args, boards):
         return 0
     if not boards:
@@ -64,7 +78,11 @@ def _cmd_boards_list(args: argparse.Namespace) -> int:
     for b in boards:
         marker = "●" if b["is_current"] else " "
         name = (b.get("name") or "") + (" [archived]" if b.get("archived") else "")
-        print(f"{marker:2s}  {b['slug']:24s}  {name:28s}  {_fmt_counts(b['counts'] or {}, '(empty)')}")
+        # An archived board's DB moved to _archived/ with it, so no "yet" there.
+        no_db = "(no database)" if b.get("archived") else "(no database yet)"
+        counts = (f"(unreadable: {b['unreadable']})" if b["unreadable"]
+                  else no_db if b["missing"] else _fmt_counts(b["counts"], "(empty)"))
+        print(f"{marker:2s}  {b['slug']:24s}  {name:28s}  {counts}")
     print(f"\nCurrent board: {current}")
     if len(boards) > 1:
         print("Switch boards with `hermes kanban boards switch <slug>`.")
@@ -130,12 +148,19 @@ def _cmd_boards_switch(args: argparse.Namespace) -> int:
 def _cmd_boards_show(args: argparse.Namespace) -> int:
     current = kb.get_current_board()
     meta = kb.read_board_metadata(current)
-    counts = _board_task_counts(current)
+    meta["is_current"] = True
+    _add_task_counts(meta)
+    if _json_out(args, meta):
+        return 0
+    counts = meta["counts"]
+    tasks = (f"unreadable ({meta['unreadable']})" if meta["unreadable"]
+             else "no database yet" if meta["missing"]
+             else f"{meta['total']} total" + (f" ({_fmt_counts(counts)})" if counts else ""))
     print(f"Current board: {current}\n  Display name: {meta.get('name', '')}")
     if meta.get("description"):
         print(f"  Description:  {meta['description']}")
     print(f"  DB path:      {meta['db_path']}\n"
-          f"  Tasks:        {sum(counts.values())} total" + (f" ({_fmt_counts(counts)})" if counts else ""))
+          f"  Tasks:        {tasks}")
     return 0
 
 

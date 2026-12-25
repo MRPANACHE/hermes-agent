@@ -734,6 +734,7 @@ export const zh: Translations = {
       "归档看板 '{name}'？它将被移动到 boards/_archived/ 以便稍后恢复。此看板上的任务将不再出现在 UI 中的任何地方。",
     archiveBoardTitle: "归档此看板",
     boardSwitcherHint: "看板可以将不相关的工作流分开",
+    boardUnreadable: "无法读取",
     taskCreatedWarning: "任务已创建，但：",
     moveFailed: "移动失败：",
     bulkFailed: "批量操作：",

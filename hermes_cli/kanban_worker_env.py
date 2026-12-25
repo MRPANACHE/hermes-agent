@@ -13,8 +13,9 @@ Hermes' own location before the dispatcher adds the claim.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Optional
 
 # Exact names (Windows matches case-insensitively). Host plumbing, never a profile's settings.
 _HOST_NAMES = frozenset({
@@ -65,3 +66,87 @@ def worker_client_env(env: Mapping[str, str], assignee_home: str | Path) -> dict
     # credential is not part of it: the assignee resolves its own and fails closed without it.
     names = _HOST_NAMES | {name.upper() for name in deployment_env_names()}
     return {k: v for k, v in host.items() if k.upper() in names or k.upper().startswith(_HOST_PREFIXES)}
+
+
+def scrub_worker_context(env: dict[str, str], *, direct_command: bool) -> None:
+    """Remove detached conversation state and stale direct-command Kanban state in place."""
+    from gateway.session_context import _VAR_MAP
+
+    for key in _VAR_MAP:
+        env.pop(key, None)
+    if direct_command:
+        for key in list(env):
+            if key.startswith("HERMES_KANBAN_"):
+                env.pop(key, None)
+
+
+# Reserve time for the worker to report a terminal board transition.
+KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
+
+
+def _worker_terminal_timeout_env(
+    max_runtime_seconds: Optional[int],
+    current_timeout: Optional[str],
+) -> Optional[str]:
+    """Return a worker-scoped TERMINAL_TIMEOUT override, if needed.
+
+    When ``max_runtime_seconds`` exceeds the terminal tool's default timeout,
+    raise only the child's default so a long command isn't killed by the
+    generic terminal default first.
+    """
+    if max_runtime_seconds is None:
+        return None
+    try:
+        runtime = int(max_runtime_seconds)
+    except (TypeError, ValueError):
+        return None
+    if runtime <= 0:
+        return None
+
+    desired = max(1, runtime - KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS)
+    try:
+        existing = int(str(current_timeout).strip()) if current_timeout else 0
+    except (TypeError, ValueError):
+        existing = 0
+    if existing >= desired:
+        return None
+    return str(desired)
+
+
+@contextmanager
+def _worker_profile_scope(hermes_home: str, *, bind_home: bool = True):
+    """Bind an assigned profile's runtime scope (secrets + terminal policy, optionally home) for
+    one dispatch-side read or spawn-env build.
+
+    The dispatcher runs detached from any turn, so nothing binds a profile for it: ``load_config``,
+    the toolset probes' ``get_secret`` reads and ``build_subprocess_env``'s passthrough resolution
+    all fall back to the LAUNCH profile's ambient ``os.environ`` / ``TERMINAL_*``. Binding was
+    previously conditional on ``is_multiplex_active()``, so on a single-profile host a worker for
+    profile B was built entirely from the dispatcher's own environment.
+
+    ``bind_home=False`` for the spawn-env build: which variables may cross into a child is the
+    dispatcher's ``terminal.env_passthrough`` policy; only their values come from the assignee's
+    scope. Toolset resolution binds the home and terminal policy as usual.
+
+    The secret mapping is never widened: a profile that is not this process's own home gets its own
+    ``.env`` + external sources ONLY, while the launch home keeps its established
+    env-over-``.env`` precedence (``launch_secret_scope``) so systemd / ``op run`` injection still
+    resolves for a standalone dispatcher.
+    """
+    from agent.runtime_scope import bind_state, scope_for_profile
+    from agent.secret_scope import build_profile_secret_scope
+    from hermes_constants import get_process_hermes_home
+    from tui_gateway.launch_profile_policy import launch_secret_scope, launch_terminal_env
+
+    home = Path(hermes_home)
+    is_launch_home = home.resolve() == Path(get_process_hermes_home()).resolve()
+    scope = scope_for_profile(home)
+    with bind_state(
+        scope,
+        secrets=launch_secret_scope(home) if is_launch_home else build_profile_secret_scope(home),
+        stamp_home=not is_launch_home,
+        env_overlay=launch_terminal_env() if is_launch_home and bind_home else None,
+        home_override=bind_home,
+        terminal=bind_home,
+    ):
+        yield

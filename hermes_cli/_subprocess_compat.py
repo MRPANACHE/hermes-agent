@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import suppress
 from pathlib import Path
 from typing import Mapping, NamedTuple, NoReturn, Sequence
 
@@ -40,6 +41,7 @@ __all__ = [
     "selected_git_env",
     "split_command_line",
     "suppress_platform_ver_console",
+    "terminate_process_tree",
     "windows_detach_flags",
     "windows_detach_flags_without_breakaway",
     "windows_detach_popen_kwargs",
@@ -1294,6 +1296,49 @@ def _legacy_kill_process_tree(proc: subprocess.Popen) -> None:
                            creationflags=windows_hide_flags())
         except Exception:
             pass
+
+
+def terminate_process_tree(pid: int, *, force: bool = False) -> None:
+    """Terminate a host-owned process and its descendants.
+
+    ``os.kill(pid, ...)`` only reaches the named process on Windows.  Kanban
+    workers are supervisors, so using it there would leave the arbitrary
+    command and its grandchildren running after a timeout or reclaim.  The
+    Windows ``taskkill /T`` primitive owns the whole tree; POSIX workers use
+    their private process group when they have one and fall back to the PID.
+    """
+    if not pid or pid <= 0:
+        return
+    if IS_WINDOWS:
+        argv = ["taskkill", "/T"]
+        if force:
+            argv.append("/F")
+        argv.extend(["/PID", str(int(pid))])
+        try:
+            subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+                creationflags=windows_hide_flags(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return  # the process may already be gone, or taskkill unavailable
+        return
+
+    import signal
+
+    signum = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
+    with suppress(OSError):
+        pgid = os.getpgid(int(pid))
+        killpg = getattr(os, "killpg", None)
+        if pgid == int(pid) and killpg is not None:
+            killpg(pgid, signum)
+            return
+    with suppress(OSError):
+        os.kill(int(pid), signum)
 
 
 def bounded_probe_run(

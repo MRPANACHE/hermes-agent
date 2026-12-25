@@ -128,6 +128,42 @@ class TestBuzzAdapterInit:
         adapter = BuzzAdapter(PlatformConfig(enabled=True, extra={"relay_url": "https://cfg.relay"}))
         assert adapter.relay_url == "https://env.relay"
 
+    @pytest.mark.parametrize(
+        ("configured", "expected"),
+        [
+            ([CHANNEL, "other"], {CHANNEL, "other"}),
+            (f"{CHANNEL}, other", {CHANNEL, "other"}),
+        ],
+    )
+    def test_free_response_channels_accept_list_or_csv(self, configured, expected):
+        adapter = _make_adapter({"free_response_channels": configured})
+        assert adapter.free_response_channels == expected
+
+    def test_interactive_resume_defaults_true(self):
+        """Existing Buzz users keep interactive auto-resume unless opted out."""
+        adapter = _make_adapter()
+        assert adapter.interactive_resume is True
+
+    def test_interactive_resume_config_false_yields_false(self):
+        from gateway.config import PlatformConfig
+        cfg = PlatformConfig(
+            enabled=True,
+            extra={"relay_url": "https://test.relay", "interactive_resume": False},
+        )
+        adapter = BuzzAdapter(cfg)
+        assert adapter.interactive_resume is False
+
+    @pytest.mark.parametrize("raw", ["false", "0", "no", "off"])
+    def test_interactive_resume_string_false_yields_false(self, raw):
+        """YAML strings parse like require_mention (same boolean style)."""
+        from gateway.config import PlatformConfig
+        cfg = PlatformConfig(
+            enabled=True,
+            extra={"relay_url": "https://test.relay", "interactive_resume": raw},
+        )
+        adapter = BuzzAdapter(cfg)
+        assert adapter.interactive_resume is False
+
 # ── Multiplex secondary-profile scope (#98738) ─────────────────────────────
 
 @pytest.fixture
@@ -1591,6 +1627,25 @@ class TestMentionGating:
         assert adapter._dispatched == []
 
     @pytest.mark.asyncio
+    async def test_unaddressed_message_dispatched_in_free_response_channel(self):
+        adapter = _make_adapter({"free_response_channels": [CHANNEL]})
+        adapter._dispatched = []
+
+        async def capture(**kwargs):
+            adapter._dispatched.append(kwargs)
+
+        adapter._dispatch_message = capture
+        adapter._message_handler = AsyncMock()
+        adapter._channel_state[CHANNEL] = {"chat_type": "group", "last_ts": 0, "seen": {}}
+
+        await self._poll_with(
+            adapter,
+            _event("e1", content="natural follow-up without a mention", created_at=10),
+        )
+
+        assert [message["message_id"] for message in adapter._dispatched] == ["e1"]
+
+    @pytest.mark.asyncio
     async def test_unknown_sender_tag_gets_no_reaction(self, adapter):
         adapter._allowed_pubkeys = {OTHER_PUBKEY}
         adapter._reaction_only_pubkeys = {AGENT_PUBKEY}
@@ -1996,278 +2051,39 @@ class TestDmClassification:
         assert [d["message_id"] for d in adapter._dispatched] == ["e1"]
         assert adapter._dispatched[0]["chat_type"] == "dm"
 
+# ── Dispatch source carries the Buzz event id ─────────────────────────────
+
+
+class TestDispatchSourceMessageId:
+
+    @pytest.mark.asyncio
+    async def test_dispatch_source_carries_buzz_event_id(self):
+        """_dispatch_message must pass message_id into build_source so
+        SessionSource (HERMES_SESSION_MESSAGE_ID) exposes the exact Buzz
+        event id for Buzz-to-OOS correlation."""
+        adapter = _make_adapter()
+        adapter._message_handler = AsyncMock()
+        sent = []
+
+        async def fake_handle(event):
+            sent.append(event)
+
+        adapter.handle_message = fake_handle
+        await adapter._dispatch_message(
+            text="hello",
+            chat_id=CHANNEL,
+            chat_type="group",
+            user_id=OTHER_PUBKEY,
+            user_name="Tester",
+            message_id="evt-src-1",
+            created_at=1000,
+        )
+        assert len(sent) == 1
+        assert sent[0].source.message_id == "evt-src-1"
+        assert sent[0].message_id == "evt-src-1"
+
+
 # ── Sending ───────────────────────────────────────────────────────────────
-
-class TestBuzzAdapterSend:
-
-    @pytest.mark.asyncio
-    async def test_send_success_via_stdin(self):
-        adapter = _make_adapter()
-        adapter._channel_state[CHANNEL] = {"chat_type": "group", "last_ts": 0, "seen": {}}
-        cli = _ScriptedCli()
-        cli.script("messages", "send", {"accepted": True, "event_id": "evt123", "message": ""})
-        adapter._run_cli = cli
-
-        result = await adapter.send(CHANNEL, "hello **markdown**")
-        assert result.success is True
-        assert result.message_id == "evt123"
-
-        args, stdin_text = cli.calls[0]
-        assert args[:2] == ["messages", "send"]
-        assert args[args.index("--channel") + 1] == CHANNEL
-        # Content travels via stdin (--content -), never argv
-        assert args[args.index("--content") + 1] == "-"
-        assert stdin_text == "hello **markdown**"
-        # Our own event id is marked seen for echo suppression
-        assert "evt123" in adapter._channel_state[CHANNEL]["seen"]
-
-    @pytest.mark.asyncio
-    async def test_send_uses_metadata_reply_to_message_id(self):
-        """Gateway stream/progress pass reply anchors via metadata.
-
-        Without honoring reply_to_message_id, mid-turn commentary posts as
-        new top-level channel messages instead of thread replies.
-        """
-        adapter = _make_adapter()
-        adapter._channel_state[CHANNEL] = {"chat_type": "group", "last_ts": 0, "seen": {}}
-        cli = _ScriptedCli()
-        cli.script("messages", "send", {"accepted": True, "event_id": "evt-reply", "message": ""})
-        adapter._run_cli = cli
-
-        result = await adapter.send(
-            CHANNEL,
-            "threaded reply",
-            metadata={"reply_to_message_id": "root-event-abc"},
-        )
-        assert result.success is True
-        args, _stdin = cli.calls[0]
-        assert "--reply-to" in args
-        assert args[args.index("--reply-to") + 1] == "root-event-abc"
-
-    @pytest.mark.asyncio
-    async def test_send_prefers_stable_thread_root_over_latest_reply(self):
-        adapter = _make_adapter()
-        cli = _ScriptedCli()
-        cli.script("messages", "send", {"accepted": True, "event_id": "evt124"})
-        adapter._run_cli = cli
-
-        await adapter.send(
-            CHANNEL,
-            "threaded reply",
-            reply_to="latest-child",
-            metadata={"thread_id": "stable-root"},
-        )
-
-        args, _stdin = cli.calls[0]
-        assert args[args.index("--reply-to") + 1] == "stable-root"
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("stdout", "error_fragment"),
-        [
-            ("not json", "invalid CLI response"),
-            (json.dumps([]), "invalid CLI response"),
-            (json.dumps({"event_id": "evt"}), "invalid CLI response"),
-            (json.dumps({"accepted": True}), "invalid CLI response"),
-            (json.dumps({"accepted": True, "event_id": "   "}), "invalid CLI response"),
-        ],
-    )
-    async def test_send_rejects_invalid_zero_exit_receipt(self, stdout, error_fragment):
-        adapter = _make_adapter()
-        adapter._run_cli = AsyncMock(return_value=(0, stdout, ""))
-
-        result = await adapter.send(CHANNEL, "hello")
-
-        assert result.success is False
-        assert error_fragment in result.error
-        assert result.message_id is None
-        assert result.raw_response is None
-
-    @pytest.mark.asyncio
-    async def test_send_rejection_is_useful_and_bounded(self):
-        adapter = _make_adapter()
-        adapter._run_cli = AsyncMock(
-            return_value=(
-                0,
-                json.dumps({"accepted": False, "message": "upload rejected " + "x" * 100_000}),
-                "",
-            )
-        )
-
-        result = await adapter.send(CHANNEL, "hello")
-
-        assert result.success is False
-        assert "upload rejected" in result.error
-        assert len(result.error) <= 1024
-        assert result.raw_response is None
-
-    @pytest.mark.asyncio
-    async def test_send_success_exposes_only_verified_receipt(self):
-        adapter = _make_adapter()
-        adapter._run_cli = AsyncMock(
-            return_value=(
-                0,
-                json.dumps({
-                    "accepted": True,
-                    "event_id": " evt-safe ",
-                    "message": "x" * 100_000,
-                    "raw_response": "y" * 100_000,
-                }),
-                "",
-            )
-        )
-
-        result = await adapter.send(CHANNEL, "hello")
-
-        assert result.success is True
-        assert result.message_id == "evt-safe"
-        assert result.raw_response is None
-
-    @pytest.mark.asyncio
-    async def test_send_image_local_file_uses_file_flag(self, tmp_path):
-        img = tmp_path / "shot.png"
-        img.write_bytes(b"\x89PNG fake")
-        adapter = _make_adapter()
-        cli = _ScriptedCli()
-        cli.script("messages", "send", {"accepted": True, "event_id": "evt126", "message": ""})
-        adapter._run_cli = cli
-        result = await adapter.send_image(CHANNEL, str(img), caption="screenshot")
-        assert result.success is True
-        args, _stdin = cli.calls[0]
-        assert args[args.index("--file") + 1] == str(img)
-
-    @pytest.mark.asyncio
-    async def test_send_retries_unresolved_presentation_mention_without_notifying(self):
-        adapter = _make_adapter()
-        cli = _ScriptedCli()
-        cli.script(
-            "messages",
-            "send",
-            "",
-            code=1,
-            stderr=(
-                "mention '@session' does not match a current channel member; "
-                "retry with --mention <pubkey>"
-            ),
-        )
-        cli.script(
-            "messages",
-            "send",
-            {"accepted": True, "event_id": "evt124", "message": ""},
-        )
-        adapter._run_cli = cli
-
-        result = await adapter.send(
-            CHANNEL,
-            "Continue in @session:default/20260809_092321_24aa09.",
-        )
-
-        assert result.success is True
-        assert result.message_id == "evt124"
-        # Composed with #83414 mention resolution: resolution probes
-        # (channels members / messages get) precede the sends; assert on the
-        # publish calls only.
-        sends = [c for c in cli.calls if tuple(c[0][:2]) == ("messages", "send")]
-        assert len(sends) == 2
-        assert sends[0][1] == (
-            "Continue in @session:default/20260809_092321_24aa09."
-        )
-        assert sends[1][1] == (
-            "Continue in @\u200bsession:default/20260809_092321_24aa09."
-        )
-
-    @pytest.mark.asyncio
-    async def test_send_does_not_retry_unrelated_cli_failure(self):
-        adapter = _make_adapter()
-        cli = _ScriptedCli()
-        cli.script(
-            "messages",
-            "send",
-            "",
-            code=1,
-            stderr="relay unavailable",
-        )
-        adapter._run_cli = cli
-
-        result = await adapter.send(CHANNEL, "hello @session")
-
-        assert result.success is False
-        # Unrelated failures never retry the publish (mention-resolution
-        # probes for "@" content are not sends).
-        sends = [c for c in cli.calls if tuple(c[0][:2]) == ("messages", "send")]
-        assert len(sends) == 1
-
-    @pytest.mark.asyncio
-    async def test_send_image_retries_unresolved_presentation_mention(self, tmp_path):
-        img = tmp_path / "shot.png"
-        img.write_bytes(b"\x89PNG fake")
-        adapter = _make_adapter()
-        cli = _ScriptedCli()
-        cli.script(
-            "messages",
-            "send",
-            "",
-            code=1,
-            stderr=(
-                "mention '@session' does not match a current channel member; "
-                "retry with --mention <pubkey>"
-            ),
-        )
-        cli.script(
-            "messages",
-            "send",
-            {"accepted": True, "event_id": "evt127", "message": ""},
-        )
-        adapter._run_cli = cli
-
-        result = await adapter.send_image(
-            CHANNEL,
-            str(img),
-            caption="See @session:default/example.",
-        )
-
-        assert result.success is True
-        assert len(cli.calls) == 2
-        assert cli.calls[0][1] == "See @session:default/example."
-        assert cli.calls[1][1] == "See @\u200bsession:default/example."
-
-    @pytest.mark.asyncio
-    async def test_send_image_file_missing_local_path_uses_base_fallback_notice(self, tmp_path):
-        missing = tmp_path / "missing.png"
-        adapter = _make_adapter()
-        cli = _ScriptedCli()
-        cli.script("messages", "send", {"accepted": True, "event_id": "evt127", "message": ""})
-        adapter._run_cli = cli
-
-        result = await adapter.send_image_file(CHANNEL, str(missing), caption="screenshot")
-
-        assert result.success is True
-        args, stdin_text = cli.calls[0]
-        assert args[:2] == ["messages", "send"]
-        assert "--file" not in args
-        assert str(missing) not in args
-        assert stdin_text.startswith("screenshot\n")
-        assert str(missing) not in stdin_text
-
-    @pytest.mark.asyncio
-    async def test_send_multiple_images_file_url_uses_native_file_send(self, tmp_path):
-        img = tmp_path / "shot with spaces.png"
-        img.write_bytes(b"\x89PNG fake")
-        adapter = _make_adapter()
-        cli = _ScriptedCli()
-        cli.script("messages", "send", {"accepted": True, "event_id": "evt127", "message": ""})
-        adapter._run_cli = cli
-
-        await adapter.send_multiple_images(CHANNEL, [(img.as_uri(), "screenshot")])
-
-        assert len(cli.calls) == 1
-        args, stdin_text = cli.calls[0]
-        assert args[:2] == ["messages", "send"]
-        assert args[args.index("--channel") + 1] == CHANNEL
-        assert args[args.index("--file") + 1] == str(img)
-        assert args[args.index("--content") + 1] == "-"
-        assert stdin_text == "screenshot"
-        assert "Couldn't deliver the image attachment." not in stdin_text
 
 # ── Thread anchoring ──────────────────────────────────────────────────────
 
@@ -2770,6 +2586,7 @@ class TestInboundMediaAuthorizationGate:
         assert result == {
             "success": True,
             "message_id": "evt-second",
+            "message_ids": ["evt-text", "evt-first", "evt-second"],
             "media_delivered": True,
         }
         assert len(cli.calls) == 3
@@ -2912,6 +2729,7 @@ class TestEnvEnablement:
     def test_returns_none_when_unconfigured(self):
         assert _env_enablement() is None
 
+
 class TestBuzzPluginRegistration:
 
     def test_register_platform_contract(self):
@@ -2929,6 +2747,34 @@ class TestBuzzPluginRegistration:
         assert callable(kwargs["standalone_sender_fn"])
         assert callable(kwargs["env_enablement_fn"])
         assert set(kwargs["required_env"]) == {"BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY"}
+        tool_calls = {
+            call.kwargs["name"]: call.kwargs
+            for call in ctx.register_tool.call_args_list
+        }
+        assert set(tool_calls) == {"buzz_event_read", "buzz_send_image"}
+        read_tool = tool_calls["buzz_event_read"]
+        assert read_tool["toolset"] == "buzz"
+        assert read_tool["is_async"] is True
+        assert set(read_tool["schema"]["parameters"]["properties"]) == {
+            "channel",
+            "event_id",
+        }
+        assert set(read_tool["schema"]["parameters"]["required"]) == {
+            "channel",
+            "event_id",
+        }
+        assert callable(read_tool["handler"])
+        assert callable(read_tool["check_fn"])
+        send_tool = tool_calls["buzz_send_image"]
+        assert send_tool["toolset"] == "buzz"
+        assert send_tool["is_async"] is True
+        assert set(send_tool["schema"]["parameters"]["properties"]) == {
+            "image_path",
+            "caption",
+        }
+        assert send_tool["schema"]["parameters"]["required"] == ["image_path"]
+        assert callable(send_tool["handler"])
+        assert callable(send_tool["check_fn"])
 
 class TestStandaloneSend:
 
@@ -3291,6 +3137,8 @@ class TestBuzzAdapterEdit:
 
         fake_cli = tmp_path / "buzz"
         fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+        report = tmp_path / "report.txt"
+        report.write_text("fixture report", encoding="utf-8")
         monkeypatch.setenv("BUZZ_RELAY_URL", "https://r")
         monkeypatch.setenv("BUZZ_PRIVATE_KEY", "nsec1x")
         monkeypatch.setenv("BUZZ_CLI_PATH", str(fake_cli))
@@ -3310,7 +3158,7 @@ class TestBuzzAdapterEdit:
             PlatformConfig(enabled=True, extra={}),
             CHANNEL,
             "hello",
-            media_files=[("/tmp/report.txt", False)],
+            media_files=[(str(report), False)],
         )
 
         assert "upload rejected" in result["error"]

@@ -451,16 +451,13 @@ def _gateway_listener(profile: str, home: Path) -> tuple[bool, str, Path]:
 
 def _listener_api_server_extra(listener_home: Path) -> dict:
     """``platforms.api_server.extra`` of the listener profile's config ({} when unreadable)."""
+    from agent.runtime_scope import bind_profile_scope
     from hermes_cli.config import load_config
     try:
         # Profile-scoped read through the CANONICAL loader (managed-scope overlay, ${ENV_VAR}
         # expansion) — never a raw yaml.safe_load (tests/hermes_cli/test_config_read_guard.py).
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-        token = set_hermes_home_override(str(listener_home))
-        try:
+        with bind_profile_scope(listener_home, hydrate_secrets=False):
             profile_cfg = load_config()
-        finally:
-            reset_hermes_home_override(token)
         extra = cfg_get(profile_cfg, "platforms", "api_server", "extra", default=None)
         return extra if isinstance(extra, dict) else {}
     except Exception:  # health: allow BLE001 -- moved from _gateway_fire_endpoint; unreadable config falls back to env

@@ -275,25 +275,19 @@ def _refused_owner_verdict(exc: PermissionError) -> GatewayDiscovery | None:
 def _served_by_multiplexer(home: Path, *, timeout: float) -> GatewayDiscovery | None:
     """A served secondary has no socket of its own: the default multiplexer's control socket
     answers for it, and its ``identify`` lists the home under ``served_profiles``. Only the
-    multiplexer's live descriptor proves service; a held ``gateway.lock`` alone does not."""
+    multiplexer's live descriptor proves service; a held ``gateway.lock`` alone does not. A standalone
+    secondary is never served, so the default gateway is not asked about it."""
     from hermes_cli.gateway_runtime_discovery import DiscoveryError, query_identify
-    from hermes_cli.gateway_runtime_multiplex import multiplexer_root_for
-    root = multiplexer_root_for(home)
+    from hermes_cli.gateway_runtime_multiplex import consultable_multiplexer_root
+    root = consultable_multiplexer_root(home)
     if root is None:
         return None
     try:
         payload = query_identify(root, timeout=timeout)
     except PermissionError as exc:
-        # The multiplexer's pipe proved the boundary: name it for the secondary too (#140706), unless
-        # the boot policy never serves this home (a standalone secondary starts its own gateway). Any
-        # other refusal is "not served" before a config is read, as on POSIX, where none is proven.
-        named = _refused_owner_verdict(exc)
-        if named is None:
-            return None
-        from hermes_cli.gateway_multiplex_mode import host_serves_named_profile
-        if host_serves_named_profile(root, home) is False:
-            return None
-        return named
+        # The multiplexer's pipe proved the boundary: name it for the secondary too (#140706). Any
+        # other refusal is "not served", as on POSIX, where none is proven.
+        return _refused_owner_verdict(exc)
     except (FileNotFoundError, ConnectionRefusedError, TimeoutError, DiscoveryError,
             OSError, ValueError, TypeError):
         return None
@@ -508,24 +502,32 @@ def _owner_has_live_work(control_home: Path) -> bool:
     return work is None or bool(work.get("active_agents") or work.get("active_work"))
 
 
+def _drain_marked(home: Path) -> bool:
+    from gateway.drain_control import drain_requested
+    return drain_requested(home=home)
+
+
 def _spawn_mode(sessions_only: bool) -> dict:
     """``spawn_unmanaged_gateway``'s mode keywords; none for a full or plain idle-exit start."""
     return {"sessions_only": True} if sessions_only else {}
 
 
 def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = None,
-                           idle_exit: bool = False, sessions_only: bool = False,
+                           idle_exit: bool = False, wait_for_drain: bool = False,
+                           sessions_only: bool = False,
                            replace_existing: bool = True) -> GatewayDiscovery:
     """``_ensure_gateway_runtime`` under the request's ``lock_decision`` for *profile_home*: the
     discoveries it runs for the resolved owner home reuse that decision. Update rollback sets
     ``replace_existing=False``: it may restore an absent gateway, never stop a new owner."""
     with lock_decision(profile_home) as repair:
         return _ensure_gateway_runtime(profile_home, timeout=timeout, idle_exit=idle_exit,
-                                       sessions_only=sessions_only, repair=repair, replace_existing=replace_existing)
+                                       wait_for_drain=wait_for_drain, sessions_only=sessions_only,
+                                       repair=repair, replace_existing=replace_existing)
 
 
 def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, idle_exit: bool,
-                            sessions_only: bool, repair: bool, replace_existing: bool) -> GatewayDiscovery:
+                            wait_for_drain: bool, sessions_only: bool, repair: bool,
+                            replace_existing: bool) -> GatewayDiscovery:
     """Ensure once; pending remains pending at deadline.
 
     ``timeout`` None: :data:`DEFAULT_ENSURE_TIMEOUT`, extended while the pending start's owner keeps
@@ -551,8 +553,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     """
     import time
     from hermes_cli.gateway_runtime_service import (
-        RuntimeStartError, discover_existing_gateway_service, remaining,
-        start_existing_gateway_service,
+        RuntimeStartError, remaining,
     )
     from hermes_constants import get_default_hermes_root, get_process_hermes_home
 
@@ -574,8 +575,13 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     try:
         while True:
             # The install-root marker also covers profiles.
-            if _update_fenced({home, get_process_hermes_home(), get_default_hermes_root()}):
-                return _fenced_verdict(home, remaining(deadline))
+            draining = wait_for_drain and _drain_marked(home)
+            if draining or _update_fenced({home, get_process_hermes_home(), get_default_hermes_root()}):
+                if not wait_for_drain:
+                    return _fenced_verdict(home, remaining(deadline))
+                # Await maintenance, never start or replace an owner behind its fence.
+                time.sleep(min(0.1, remaining(deadline)))
+                continue
             # Sampled before every probe, for the starts this call awaits (``waiting``: one it saw
             # pending, joined or started, multiplexer root included), so a probe that spent its whole
             # budget on a starved owner is still followed by a progress verdict. An owner never seen
@@ -598,11 +604,14 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
                 waiting.clear()
                 time.sleep(min(0.1, remaining(deadline)))
                 continue
+            if wait_for_drain and observed.state == "draining":
+                time.sleep(min(0.1, remaining(deadline)))
+                continue
             if observed.state not in {"absent", "starting"}:
                 from hermes_cli.gateway_runtime_service import refresh_ready_owner_launcher
                 refresh_ready_owner_launcher(home, observed)
                 return observed
-            if status is not None and observed.state == "absent":
+            if child is not None and status is not None and observed.state == "absent":
                 # The one start this invocation requested died without leaving an owner: waiting
                 # out the deadline cannot change that, and this call never launches a second one.
                 # Its own (redacted) output is the answer the user needs, not a pointer to a file.
@@ -625,32 +634,14 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
                 requested = True
                 waiting[reserved] = None
             if observed.state == "absent" and not requested:
-                # A named profile the default multiplexer serves has no daemon of its own: start
-                # (or await) the MULTIPLEXER. A per-profile spawn here would become a second owner
-                # that blocks the multiplexer's next all-or-nothing reserve.
-                from hermes_cli.gateway_runtime_multiplex import implied_host_root, multiplexer_serves_home
-                target = multiplexer_serves_home(home) or home
-                service = discover_existing_gateway_service(target, deadline=deadline)
-                if service is None and target == home and (host := implied_host_root(home)) is not None:
-                    # Main's guard refuses a named profile a gateway of its own unless it is standalone
-                    # or already installed; with no multiplexer evidence yet, the host is still its owner.
-                    target = host
-                    service = discover_existing_gateway_service(target, deadline=deadline)
-                # Runtime locks settle races remaining after this second probe.
-                observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
-                if observed.state != "absent":
-                    waiting.update(dict.fromkeys([home] if observed.state == "starting" else []))
+                from hermes_cli.gateway_runtime_start import request_absent_gateway
+                started = request_absent_gateway(home, deadline=deadline, idle_exit=idle_exit, waiting=waiting,
+                                                 wait_for_drain=wait_for_drain, **_spawn_mode(sessions_only))
+                if started is None:
                     continue
-                if service is not None:
-                    start_existing_gateway_service(service, deadline=deadline)
-                else:
-                    from hermes_cli.gateway_runtime_start import spawn_unmanaged_gateway, stdio_log_size
-                    child_home, child_offset = target, stdio_log_size(target)
-                    child = spawn_unmanaged_gateway(target, deadline=deadline, idle_exit=idle_exit,
-                                                    **_spawn_mode(sessions_only))
+                child_home, child_offset, child = started
                 requested = True
-                waiting[target] = None
-            # Never raises: an exhausted budget gets one more sample (top of loop) before its verdict.
+                waiting[child_home] = None
             time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
             # Capped low: each probe is a lock-file read or one local identify, and READY is noticed
             # within ~50 ms instead of up to 250 ms later on every cold start.

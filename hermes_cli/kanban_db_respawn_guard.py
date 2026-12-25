@@ -148,8 +148,9 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
+    from hermes_cli.kanban_pr_guard import pr_comments
+
+    pr_times = [t for t, c in pr_comments(conn, task_id, now)
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
     if pr_times:
         # Strictly after: a same-second tie stays guarded (fail closed).
@@ -216,3 +217,78 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
 
 
 from hermes_cli import kanban_db as _kb
+
+
+def dispatch_respawn_guard(
+    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
+    pr_states: Optional[dict[str, str]] = None,
+) -> Optional[str]:
+    """Moved respawn checks plus dispatch-local cooldown, budget and PR admission rules."""
+    rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
+    latest_run = conn.execute(
+        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL ORDER BY ended_at DESC, id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    infrastructure = (latest_run is not None
+                      and latest_run["outcome"] in {"spawn_failed", "interrupted"}
+                      and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
+    ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
+    if rl_cooldown > 0 and ended_at is not None and (int(time.time()) - ended_at) < rl_cooldown:
+        return "infrastructure_cooldown"
+
+    reason = check_respawn_guard(conn, task_id, lane=lane)
+    if reason not in (None, "active_pr"):
+        return reason
+
+    task = _kb.get_task(conn, task_id)
+    if task and task.max_runtime_seconds is not None and conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='budget_continued' LIMIT 1", (task_id,)).fetchone():
+        history = _kb.goal_budget_history(conn, task_id)
+        if history["active_chain"] and history["runtime_seconds"] >= task.max_runtime_seconds:
+            return "budget_runtime_limit_reached: explicit operator action required"
+    if reason is None:
+        return None
+
+    from hermes_cli.kanban_pr_guard import pr_comments
+    now = int(time.time())
+    pr_times = [t for t, comment in pr_comments(conn, task_id, now)
+                if any((pr_states or {}).get(url) not in {"MERGED", "CLOSED"}
+                       for url in _RESPAWN_GUARD_PR_URL_RE.findall(
+                           _kb._lossy_text(comment["body"]) or ""))
+                and not _kb._initial_parent_pr_reference(conn, task_id, comment)]
+    if not pr_times:
+        return None
+    if any(_is_handoff_event(event["kind"], event["payload"])
+           for _, event in _rows_since(
+               conn, "task_events", task_id, max(pr_times),
+               "AND kind IN ('assigned', 'changes_requested', 'review_reopened')",
+               cols=", kind, payload", strict=True)):
+        return None
+    rework = conn.execute(
+        "SELECT 1 FROM task_runs r JOIN task_events e "
+        "ON e.task_id = r.task_id AND e.run_id = r.id "
+        "JOIN tasks t ON t.id = r.task_id "
+        "WHERE r.task_id = ? AND r.id = "
+        "(SELECT MAX(id) FROM task_runs WHERE task_id = ?) "
+        "AND r.outcome = 'changes_requested' "
+        "AND e.kind = 'changes_requested' AND json_valid(e.payload) "
+        "AND json_extract(e.payload, '$.status') IN ('ready', 'todo') "
+        "AND json_extract(e.payload, '$.implementer') = t.assignee "
+        "AND t.status = 'ready' AND t.current_run_id IS NULL LIMIT 1",
+        (task_id, task_id),
+    ).fetchone()
+    if rework:
+        return None
+    last_comment = conn.execute(
+        "SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind = 'commented'",
+        (task_id,),
+    ).fetchone()
+    if last_comment and last_comment["id"] is not None and conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'unblocked' AND id > ? LIMIT 1",
+            (task_id, last_comment["id"]),
+    ).fetchone():
+        return None
+    if _kb.ready_resume_admitted(conn, task_id):
+        return None
+    return "active_pr"

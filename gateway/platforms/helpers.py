@@ -582,7 +582,9 @@ def redact_phone(phone: str) -> str:
 # primitives but keeps its own MarkdownV2-aware renderer.
 # Delimiter row: optional outer pipes, dash cells (optional alignment colons). Requires at
 # least one internal '|' so a lone '---' rule is NOT matched.
-TABLE_SEPARATOR_RE = re.compile(r'^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*){1,}\|?\s*$')
+# Each optional pipe carries the whitespace after it. With ``\s*\|?\s*`` two runs touch when the pipe
+# is absent, which is quadratic on a long line of spaces.
+TABLE_SEPARATOR_RE = re.compile(r'^\s*(?:\|\s*)?:?-+:?\s*(?:\|\s*:?-+:?\s*)+(?:\|\s*)?$')
 
 
 def is_table_row(line: str) -> bool:

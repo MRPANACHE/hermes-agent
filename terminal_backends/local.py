@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
 from agent.runtime_cwd import process_cwd
 from agent.runtime_scope import bind_state, scope_for_profile
 from agent.secret_scope import current_secret_scope, current_secret_scope_home
@@ -1524,7 +1525,7 @@ class HostEnvShell(BaseEnvironment):
     def _snapshot_excluded_passthrough_names(self) -> tuple[str, ...]:
         """Plus the plugins' session env names: each command gets its own session's values. Plus
         :meth:`_declared_secret_names`: a key the snapshot captured before its declaration (or the
-        plugin's registration) stays out."""
+        plugin's registration) stays out. Dispatcher identity stays out of shared shell snapshots too."""
         # These names match in any case, and the declared ones and the tokens with a numbered
         # suffix too (``_filter_secret_env``, ``_is_provider_env_blocklisted``), so every such
         # spelling the env or the captured shell state holds is excluded: a login profile may
@@ -1533,7 +1534,10 @@ class HostEnvShell(BaseEnvironment):
         live = {n for n in self._captured_env_names()
                 if n.upper() in folded or _NUMBERED_SIBLING_RE.sub("", n.upper()) in registered}
         declared = (n for n in folded | live if _SHELL_ENV_NAME_RE.fullmatch(n))
-        return tuple(sorted({*super()._snapshot_excluded_passthrough_names(), *session_env_names(), *declared}))
+        return tuple(sorted({
+            *super()._snapshot_excluded_passthrough_names(), *KANBAN_ENV_KEYS,
+            DELEGATED_CHILD_ENV_MARKER, *session_env_names(), *declared,
+        }))
 
     def _captured_env_names(self) -> set[str]:
         """Every env name the host knows this terminal's commands may get: the process and backend env."""

@@ -39,6 +39,15 @@ from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import OperationType, apply_v4a_operations, parse_v4a_patch
 from tools.builtin.files import native as _native_io
 
+
+def _pinned_writes(path: str):
+    """The PR-working-copy module when it granted ``path`` in this tool call, else ``None``.
+
+    Looks the module up instead of importing it: a helper that never loaded granted nothing, and this must not
+    become a second way for the file tools to fail at import."""
+    module = sys.modules.get("tools.instruction_worktree_writes")
+    return module if module is not None and module.is_granted(path) else None
+
 logger = logging.getLogger(__name__)
 
 # --- Binary-content identification -------------------------------------------
@@ -804,7 +813,14 @@ class ShellFileOperations(FileOperations):
         arithmetic (zsh parses leading-zero constants as decimal), quoted so zsh
         doesn't =word-expand. ``trap ... EXIT`` removes the temp on every failure.
         The local POSIX backend does the same in-process (``tools.builtin.files.native``).
+
+        A path the PR-working-copy allowance granted in this tool call is written PINNED instead, whichever
+        backend path would otherwise run (``tools.instruction_worktree_writes``).
         """
+        pinned = _pinned_writes(path)
+        if pinned is not None:
+            error = pinned.pinned_write(path, content.encode("utf-8", "surrogateescape"))
+            return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
         if self._native_read_enabled():
             error = _native_io.atomic_write(self._native_path(path), content.encode("utf-8", "surrogateescape"))
             return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
@@ -1553,6 +1569,10 @@ class ShellFileOperations(FileOperations):
         if denied:
             return WriteResult(error=denied)
         path = self._expand_path(path)
+        pinned = _pinned_writes(path)
+        if pinned is not None:
+            error = pinned.pinned_delete(path)
+            return WriteResult(error=f"Failed to delete {path}: {error}") if error else WriteResult()
         # Path baked in via repr() for shell-independent quoting; no
         # ``unlink(missing_ok=True)`` (a 3.7 remote interpreter lacks it).
         snippet = (
@@ -1591,6 +1611,12 @@ class ShellFileOperations(FileOperations):
                 return WriteResult(error=denied)
         src = self._expand_path(src)
         dst = self._expand_path(dst)
+        # The gate grants both ends of a move inside PR working copies; a move across that boundary was approved
+        # as a whole and runs as an ordinary ``mv`` (which also crosses filesystems).
+        pinned = _pinned_writes(src) and _pinned_writes(dst)
+        if pinned is not None:
+            error = pinned.pinned_move(src, dst)
+            return WriteResult(error=f"Failed to move {src} -> {dst}: {error}") if error else WriteResult()
         result = self._exec(f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}")
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")

@@ -1,5 +1,6 @@
 """Recovery must not retain every decoded spool payload while sorting."""
 
+import importlib
 import tracemalloc
 from pathlib import Path
 
@@ -25,6 +26,9 @@ def test_recovery_payload_memory_does_not_scale_with_backlog(
     class Sink:
         messages = Messages()
 
+    # Meet de herstelpiek, niet de eerste import in een geïsoleerde CI-worker.
+    importlib.import_module("gateway.session_transcript")
+    importlib.import_module("persistence.conversation.messages")
     tracemalloc.start()
     try:
         assert shutdown_flush.recover_pending_to_db(Sink()) == 24

@@ -24,6 +24,7 @@ from gateway.outbound.senders import (
 from gateway.platform_adapter import AdapterFactory
 from gateway.platforms.docker_media_paths import stage_docker_media
 from gateway.platforms.plugin_send import StandaloneSender
+from gateway.session_context import get_session_env
 from tools.context import run_async
 from tools.registry import tool_error
 from hermes_cli.profile_env import load_env_file
@@ -524,12 +525,25 @@ async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None
         runner, adapter = live or _live_adapter(platform, chat_id, thread_id)
     except SharedBotTargetRefused as e:
         return {"error": str(e)}  # no standalone fallback: that would be the same refusal's bypass
+    if platform_name == "buzz" and runner is not None:
+        profile = get_session_env("HERMES_SESSION_PROFILE", "").strip() or None
+        resolver = getattr(runner, "_authorization_adapter", None)
+        try:
+            if callable(resolver):
+                adapter = resolver(platform, profile=profile)
+            elif profile and profile != "default":
+                adapter = None
+        except Exception:  # health: allow BLE001 -- a profile adapter lookup failure may not fall back across profiles
+            adapter = None
+        if adapter is None:
+            return {"error": "No live Buzz adapter for the current profile"}
     if adapter is not None:
         try:
             metadata = {**({"thread_id": thread_id} if thread_id else {}),
                         **({"publish_topic": chat_id} if platform_name == "ntfy" and chat_id else {})} or None
             if media_files:  # always a dict result, returned as-is below
-                make_coro = lambda: _send_live_adapter_media(
+                media_sender = _send_live_buzz_media if platform_name == "buzz" else _send_live_adapter_media
+                make_coro = lambda: media_sender(
                     adapter, chat_id, chunk, media_files, thread_id=thread_id, metadata=metadata,
                     force_document=force_document)
             else:
@@ -563,10 +577,71 @@ async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None
     except Exception as e:
         logger.debug("Plugin standalone send for %s raised", platform_name, exc_info=True)
         return {"error": f"Plugin standalone send failed: {_bounded_send_error(e)}"}
+    if (platform_name == "buzz" and media_files and isinstance(result, dict)
+            and result.get("success") and not result.get("message_id")):
+        return {"error": "Buzz media send returned no event ID"}
     if isinstance(result, dict) and (result.get("success") or result.get("error")):
         return {**result, "error": _bounded_send_error(result["error"])} if result.get("error") else result
     return {"error": (f"Plugin standalone send for '{platform_name}' returned an invalid result: "
                       f"expected a dict with 'success' or 'error' keys, got {type(result).__name__}")}
+
+
+async def _send_live_buzz_media(adapter, chat_id, message, media_files, *, thread_id=None, metadata=None,
+                                force_document=False):
+    """Keep every native Buzz event receipt, including sends preceding a partial failure."""
+    message_ids = []
+    image_only = not force_document and all(
+        os.path.splitext(str(media[0] if isinstance(media, (tuple, list)) else media))[1].lower() in _IMAGE_EXTS
+        for media in media_files
+    )
+    if image_only:
+        caption, separate_text = message, None
+    else:
+        caption, separate_text = _media_caption_split(message, media_files, max_caption_len=_DEFAULT_CAPTION_LIMIT)
+    if separate_text and separate_text.strip():
+        result = await adapter.send(chat_id=chat_id, content=separate_text, metadata=metadata)
+        if not result.success or not result.message_id:
+            return {"error": f"Buzz media send failed: {_bounded_send_error(result.error or 'missing event ID')}",
+                    "sent_message_ids": message_ids}
+        message_ids.append(result.message_id)
+    from gateway.platforms.base import BasePlatformAdapter  # health: allow PLC0415 -- defer the platform base until adapter media delivery
+    total = len(media_files)
+    for index, media in enumerate(media_files):
+        media_path = media[0] if isinstance(media, (tuple, list)) and media else media
+        if not isinstance(media_path, str) or not media_path:
+            return {"error": f"Buzz media send failed: invalid media descriptor {index + 1}/{total}",
+                    "sent_message_ids": message_ids}
+        if not await asyncio.to_thread(os.path.exists, media_path):
+            return {"error": f"Buzz media send failed: media file {index + 1}/{total} was not found",
+                    "sent_message_ids": message_ids}
+        is_voice = isinstance(media, (tuple, list)) and len(media) > 1 and bool(media[1])
+        ext = os.path.splitext(str(media_path))[1].lower()
+        method_name, media_kind = _adapter_media_method(ext, is_voice or ext in _AUDIO_EXTS, force_document)
+        adapter_method = getattr(type(adapter), method_name, None)
+        if adapter_method is None or adapter_method is getattr(BasePlatformAdapter, method_name):
+            return {"error": (f"Live adapter does not implement native {media_kind} delivery; "
+                              f"media file {index + 1}/{total} was not sent"),
+                    "sent_message_ids": message_ids}
+        path_kwarg = {
+            "send_image_file": "image_path", "send_video": "video_path",
+            "send_voice": "audio_path", "send_document": "file_path",
+        }[method_name]
+        try:
+            result = await getattr(adapter, method_name)(
+                chat_id=chat_id, **{path_kwarg: str(media_path)},
+                caption=caption if index == 0 and caption else None,
+                reply_to=thread_id, metadata=metadata,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # health: allow BLE001 -- preserve prior native receipts for any adapter failure
+            return {"error": f"Buzz media send failed after {index}/{total} files: {_bounded_send_error(exc)}",
+                    "sent_message_ids": message_ids}
+        if not result.success or not result.message_id:
+            return {"error": f"Buzz media send failed after {index}/{total} files: {_bounded_send_error(result.error or 'missing event ID')}",
+                    "sent_message_ids": message_ids}
+        message_ids.append(result.message_id)
+    return {"success": True, "message_id": message_ids[-1], "message_ids": message_ids, "media_delivered": True}
 
 
 async def _send_chunks(chunks, send_one):
@@ -749,7 +824,8 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     policy = _standalone_send_policy(platform_name)
 
     def split(limit):
-        return BasePlatformAdapter.truncate_message(message, limit) if limit else [message]
+        chunks = BasePlatformAdapter.truncate_message(message, limit) if limit else [message]
+        return chunks or ([""] if media_files and platform_name == "buzz" else chunks)
     if policy is not None and (policy.all_sends or (policy.mentions and mentions) or (media_files and policy.media)):
         max_len = _platform_max_length(platform, standalone=True)
         return await _send_plugin_standalone(platform_name, pconfig, chat_id, message, split(max_len), media_files,
