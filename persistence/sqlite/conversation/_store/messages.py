@@ -1256,8 +1256,7 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> Non
         rows.close()
         if last_id == batch_start:
             break
-        conn.executemany(
-            "UPDATE messages SET display_order = ?, display_identity = ? WHERE id = ?", updates)
+        conn.executemany("UPDATE messages SET display_order = ?, display_identity = ? WHERE id = ?", updates)
 
 
 def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
