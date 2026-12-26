@@ -329,7 +329,7 @@ def _legacy_standalone_peer(our_home: Path, peer: HostGateway) -> bool:
     from gateway.control_socket import resolve_client_socket_path
 
     try:
-        attestations = json.loads((our_home / "legacy-standalone-peers.json").read_text(encoding="utf-8"))
+        attestations = json.loads((our_home / "legacy-standalone-peers.json").read_text(encoding="utf-8-sig"))
         evidence = attestations.get(str(peer.home.resolve())) if isinstance(attestations, dict) else None
         if not isinstance(evidence, dict) or type(evidence.get("pid")) is not int or evidence["pid"] != peer.pid:
             return False
