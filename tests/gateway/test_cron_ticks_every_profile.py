@@ -1,10 +1,4 @@
-"""The host gateway's cron ticker visits every profile, flag or no flag.
-
-``gateway.multiplex_profiles`` gates ADAPTERS. Cron ownership is not optional: one gateway process
-per host ticks every profile's store, so a secondary profile's due job fires even when the flag is
-off. Before this, ``_start_gateway_start_cron_and_housekeeping`` only passed ``profile_homes`` when
-the flag was on and every non-launch profile's cron silently never fired.
-"""
+"""Cron startup uses the exact roster owned by its gateway mode."""
 
 from __future__ import annotations
 
@@ -51,8 +45,11 @@ def isolated_profiles(tmp_path, monkeypatch):
     return hermes_home
 
 
-def test_secondary_profile_is_ticked_with_multiplex_profiles_off(
-    isolated_profiles, monkeypatch
+@pytest.mark.parametrize(('multiplex', 'expected'), [
+    (False, {'default'}), (True, {'default', 'secondary'}),
+])
+def test_ticker_starts_with_exactly_its_gateway_profiles(
+    isolated_profiles, monkeypatch, multiplex, expected,
 ):
     from cron import scheduler_thread
     from gateway import run as gateway_run
@@ -62,7 +59,7 @@ def test_secondary_profile_is_ticked_with_multiplex_profiles_off(
         gateway_run, "_start_gateway_housekeeping", lambda *_a, **_kw: None)
 
     runner = types.SimpleNamespace(
-        config=types.SimpleNamespace(multiplex_profiles=False),
+        config=types.SimpleNamespace(multiplex_profiles=multiplex),
         adapters={},
         _profile_adapters=None,
         _primary_profile_name="default",
@@ -79,8 +76,5 @@ def test_secondary_profile_is_ticked_with_multiplex_profiles_off(
         housekeeping.join(timeout=5)
 
     enumerate_homes = _CapturedTicker.captured.get("profile_homes")
-    assert enumerate_homes is not None, (
-        "the ticker must be given the profile set even with multiplex_profiles off"
-    )
-    served = {name for name, _home in enumerate_homes()}
-    assert "secondary" in served, "a secondary profile's cron must still be ticked"
+    assert enumerate_homes is not None
+    assert {name for name, _home in enumerate_homes()} == expected

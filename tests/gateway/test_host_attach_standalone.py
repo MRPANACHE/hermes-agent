@@ -1,5 +1,6 @@
 """A configured standalone profile may coexist, but never double-bind a served profile."""
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,72 @@ def test_boot_notice_only_labels_configured_standalone_profiles(standalone_home,
     monkeypatch.setattr(profiles, "profiles_to_serve", broken_roster)
     _log_standalone_profiles_at_boot(runner)
     assert any(r.levelname == "WARNING" and "boot notice failed" in r.message for r in caplog.records)
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize(
+    "conflict", [None, "unknown", "pid", "reused", "sha", "status_pid", "status_start",
+                 "not_running", "roster", "socket", "unverified_endpoint", "overlap"],
+)
+def test_standalone_legacy_peer_requires_live_process_and_release_evidence(
+    standalone_home, monkeypatch, conflict,
+):
+    from gateway import status
+    from hermes_cli import profiles
+
+    root, home = standalone_home
+    old1, old2, modern = (root / "profiles" / name for name in ("old1", "old2", "modern"))
+    peers = {path: os.getpid() + i for i, path in enumerate((old1, old2, modern), 1)}
+    release = "a" * 40
+    for path in peers:
+        path.mkdir()
+    evidence = {}
+    records = {}
+    for path in (old1, old2):
+        pid = peers[path]
+        evidence[str(path.resolve())] = {"pid": pid, "create_time": 1234.5, "code_sha": release}
+        records[path] = {"pid": pid, "start_time": 2345, "hermes_home": str(path.resolve()),
+                         "code_sha": release, "gateway_state": "running"}
+    key = str(old2.resolve())
+    if conflict == "unknown":
+        del evidence[key]
+    elif conflict == "pid":
+        evidence[key]["pid"] += 8
+    elif conflict == "reused":
+        evidence[key]["create_time"] -= 1
+    elif conflict == "sha":
+        records[old2]["code_sha"] = "b" * 40
+    elif conflict == "status_pid":
+        records[old2]["pid"] += 9
+    elif conflict == "status_start":
+        records[old2]["start_time"] -= 1
+    elif conflict == "not_running":
+        records[old2]["gateway_state"] = "starting"
+    elif conflict == "roster":
+        records[old2]["served_profiles"] = ["old2", "solo"]
+    elif conflict == "socket":
+        (old2 / "gateway.sock").touch()
+    elif conflict == "unverified_endpoint":
+        (modern / "gateway.sock").touch()
+    for path, record in records.items():
+        (path / "gateway_state.json").write_text(json.dumps(record))
+    (home / "legacy-standalone-peers.json").write_text(json.dumps(evidence))
+    monkeypatch.setattr(status, "_get_process_start_time", lambda _pid: 2345)
+    monkeypatch.setattr(hr, "process_create_time", lambda _pid: 1234.5)
+    monkeypatch.setattr(status, "get_runtime_status_running_pid", lambda record, **_: record["pid"])
+    monkeypatch.setattr(status, "live_gateway_pid_for_home", lambda path: (
+        None if path == modern and conflict == "unverified_endpoint" else peers.get(path)
+    ))
+    monkeypatch.setattr(profiles, "profiles_to_serve", lambda *a, **k: [(path.name, path) for path in peers])
+    overlap = conflict == "overlap"
+    identity = {"pid": peers[modern], "hermes_home": str(modern), "profile": "modern",
+                "multiplex": overlap, "served_profiles": ["modern", "solo"] if overlap else []}
+    monkeypatch.setattr(host_attach, "_identify", lambda path: identity if path == modern else None)
+    owner = host_attach.HostGateway(peers[old1], old1, (), served_known=False)
+    monkeypatch.setattr(host_attach, "host_gateway", lambda **kw: owner)
+    expected = host_attach.START if conflict is None else host_attach.REFUSE
+    assert host_attach.decide(home).outcome == expected
+    assert host_attach.standalone_attach_decision(home, None).outcome == expected
 
 
 @pytest.fixture

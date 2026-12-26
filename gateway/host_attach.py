@@ -29,8 +29,9 @@ claim-time record is published before the process knows what it will serve, so a
 for a profile nobody serves would stand down forever. Hence the split:
 
 * the record proves an OWNER exists (PID + createTime), and that alone never yields ATTACH;
-* the served set comes ONLY from a live ``identify`` answer, waited for a bounded
-  :data:`ATTACH_CHANNEL_WAIT_S`;
+* the served set comes from a live ``identify`` answer, waited for a bounded
+  :data:`ATTACH_CHANNEL_WAIT_S`. Only standalone startup can also use an
+  explicitly attested legacy peer that has no control endpoint;
 * owner present + served set unknown is a TRANSIENT verdict — do not start, do not park.
 
 Nothing here depends on the *calling* process having started anything.
@@ -38,8 +39,11 @@ Nothing here depends on the *calling* process having started anything.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -310,6 +314,50 @@ def _coexisting_gateways(owner: Optional[HostGateway]):
         yield peer
 
 
+def _legacy_standalone_peer(our_home: Path, peer: HostGateway) -> bool:
+    """Verify an operator's no-multiplex attestation for a single legacy process.
+
+    The opting-out profile's ``legacy-standalone-peers.json`` maps each verified
+    absolute peer home to {pid, create_time, code_sha}. Write an entry only after
+    verifying the *running* release and its effective standalone launch mode.
+    A new process or version needs fresh evidence. A missing socket, saved YAML,
+    or an empty status roster alone says nothing about a live peer's ownership.
+    """
+    if sys.platform != "linux" or peer.profile_label == "default":
+        return False
+    from gateway import host_rendezvous, status
+    from gateway.control_socket import resolve_client_socket_path
+
+    try:
+        attestations = json.loads((our_home / "legacy-standalone-peers.json").read_text(encoding="utf-8-sig"))
+        evidence = attestations.get(str(peer.home.resolve())) if isinstance(attestations, dict) else None
+        if not isinstance(evidence, dict) or type(evidence.get("pid")) is not int or evidence["pid"] != peer.pid:
+            return False
+        code_sha = evidence.get("code_sha")
+        created = evidence.get("create_time")
+        if not isinstance(code_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", code_sha):
+            return False
+        if type(created) not in (int, float) or created <= 0:
+            return False
+        if resolve_client_socket_path(peer.home) is not None:
+            return False
+        runtime = status.read_runtime_status(peer.home / "gateway_state.json")
+        if not isinstance(runtime, dict) or runtime.get("gateway_state") != "running":
+            return False
+        start = status._get_process_start_time(peer.pid)
+        return (
+            start is not None
+            and runtime.get("start_time") == start
+            and runtime.get("hermes_home") == str(peer.home.resolve())
+            and runtime.get("code_sha") == code_sha
+            and "served_profiles" not in runtime
+            and status.get_runtime_status_running_pid(runtime, expected_home=peer.home) == peer.pid
+            and host_rendezvous.process_create_time(peer.pid) == created
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def standalone_attach_decision(our_home: Path, owner: Optional[HostGateway]) -> Optional[HostAttachDecision]:
     """An opt-out permits coexistence only after every live gateway confirms we are unserved.
 
@@ -320,11 +368,32 @@ def standalone_attach_decision(our_home: Path, owner: Optional[HostGateway]) -> 
     if not profile_is_standalone(our_home):
         return None
     profile = profile_name_for_home(our_home)
+    # De pre-lockcontrole krijgt geen owner mee. Behoud het rendez-vousbewijs
+    # voor managed launchers die de per-home PID-probe niet herkent.
+    if owner is None:
+        owner = host_gateway()
+        if owner is not None and owner.pid == os.getpid():
+            owner = None
+    verified_homes = set()
+    used_legacy_proof = False
     for peer in _coexisting_gateways(owner):
         if not peer.served_known:
-            return HostAttachDecision(REFUSE, _unknown_served_message(peer, profile), peer, transient=True)
+            if peer.profile_label == profile or not _legacy_standalone_peer(our_home, peer):
+                return HostAttachDecision(REFUSE, _unknown_served_message(peer, profile), peer, transient=True)
+            used_legacy_proof = True
         if peer.serves(profile):
             return HostAttachDecision(REFUSE, standalone_rescan_message(profile), peer, transient=True)
+        verified_homes.add(peer.home.resolve())
+    if used_legacy_proof:
+        from gateway.control_socket import resolve_client_socket_path
+        from hermes_cli.profiles import profiles_to_serve
+
+        for _name, home in profiles_to_serve(True, include_standalone=True, include_parked=True):
+            if home.resolve() not in verified_homes and resolve_client_socket_path(home) is not None:
+                return HostAttachDecision(
+                    REFUSE, f"Gateway endpoint at {home} has no verified live owner; refusing standalone startup.",
+                    transient=True,
+                )
     logger.info("Profile '%s' is standalone by config; starting beside the host multiplexer", profile)
     return HostAttachDecision(START, "", owner)
 
