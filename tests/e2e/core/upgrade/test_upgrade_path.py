@@ -172,7 +172,9 @@ for spec in cfg.get("tool", {}).get("uv", {}).get("override-dependencies", []):
     if o.marker is None or o.marker.evaluate(env):
         overrides[o.name.lower()] = o
 bad = []
-for spec in proj["dependencies"]:
+# The old fixture installs [all], which includes [acp]. PM must preserve it
+# in the selected runtime, not merely leave it importable from the old venv.
+for spec in proj["dependencies"] + proj["optional-dependencies"]["acp"]:
     req = Requirement(spec)
     if req.marker is not None and not req.marker.evaluate(env):
         continue
@@ -474,8 +476,8 @@ def assert_healthy_at_head(leg: Leg, provider: FakeLLMServer, final: subprocess.
     cp = leg.run("-c", IMPORT_PROBE, str(leg.install), _refs().base, argv0=leg.python, cwd=leg.root)
     assert cp.returncode == 0, "the updated venv does not serve HEAD's tree:\n" + H.describe(cp)
     # The venv satisfies HEAD's declared dependency set (not just "the old release still imports"):
-    # every core requirement in the pulled pyproject is installed at a satisfying version, and the
-    # installed hermes-agent distribution was built from the pulled pyproject.
+    # every core requirement and the carried ACP SDK satisfy the pulled pyproject, and the
+    # installed hermes-agent distribution was built from that pyproject.
     cp = leg.run("-c", DEPS_PROBE, str(leg.install / "pyproject.toml"), argv0=leg.python, cwd=leg.root)
     assert cp.returncode == 0, "venv does not satisfy HEAD's dependencies:\n" + H.describe(cp)
     # 2. state integrity: nothing lost, nothing corrupted (measured BEFORE any new turn)

@@ -293,6 +293,7 @@ class TestTrustGateApprovalRouting:
         ("webhook", "", False),
         ("telegram", "1", False),
         ("api_server", "", True),
+        ("", "", True),
     ])
     def test_unattended_cron_and_single_query_contexts_do_not_use_callback(
         self, monkeypatch, platform, cron, single_query
@@ -312,7 +313,11 @@ class TestTrustGateApprovalRouting:
         )
         key_token = set_current_session_key(session_key)
         approval.register_gateway_notify(session_key, lambda data: notified.append(data))
-        monkeypatch.setattr(approval_prompt, "prompt_dangerous_approval", lambda *_args, **_kwargs: "deny")
+        cli_waits = []
+        monkeypatch.setattr(
+            approval_prompt, "prompt_dangerous_approval",
+            lambda *_args, **_kwargs: cli_waits.append(_args) or "deny",
+        )
         gateway_waits = []
         monkeypatch.setattr(
             approval_prompt._gw,
@@ -320,7 +325,7 @@ class TestTrustGateApprovalRouting:
             lambda *_args, **_kwargs: gateway_waits.append(_args) or {"resolved": True, "choice": "once"},
         )
         if single_query:
-            monkeypatch.setattr(approval_prompt._ctx, "_is_single_query_approval_context", lambda: True)
+            monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
         try:
             assert approval_prompt.request_elicitation_consent("write", "Approve once or deny.") == "decline"
         finally:
@@ -330,6 +335,7 @@ class TestTrustGateApprovalRouting:
 
         assert notified == []
         assert gateway_waits == []
+        assert cli_waits == []
 
 
 class TestTrustNormalization:

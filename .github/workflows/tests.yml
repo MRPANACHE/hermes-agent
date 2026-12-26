@@ -164,6 +164,7 @@ jobs:
           "$HERMES_PYTHON" -c "import sqlite3, hermes_state_wal as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
 
       - name: Run e2e tests
+        id: full-e2e
         # One subprocess per file, in parallel: the core suites spawn real
         # processes (serve, gateway, tui_gateway, MCP servers, SQLite writers)
         # and must not share interpreter state.
@@ -186,6 +187,19 @@ jobs:
           # No automatic re-run of a failed file: the torture chamber and the
           # exactly-once/compaction suites are race detectors, and a rare
           # corruption that passes on retry is still a corruption.
+          HERMES_TEST_FILE_RETRIES: "0"
+          HERMES_E2E_REQUIRE_TUI: "1"
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+
+      - name: Run the MCP stdio conformance file without parallel workers
+        # Compare with the complete two-worker run, even if it reported a failure.
+        if: ${{ !cancelled() && steps.full-e2e.outcome != 'skipped' }}
+        run: scripts/run_tests.sh --include-integration tests/e2e/core/mcp_plugins/test_mcp_stdio_conformance.py
+        env:
+          HERMES_TEST_WORKERS: "1"
+          HERMES_TEST_FILE_TIMEOUT: "900"
           HERMES_TEST_FILE_RETRIES: "0"
           HERMES_E2E_REQUIRE_TUI: "1"
           OPENROUTER_API_KEY: ""
