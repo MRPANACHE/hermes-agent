@@ -38,9 +38,9 @@ def transition(tmp_path):
     # Deliberately incompatible: a cached OLD_API-only PM cannot prepare this tree.
     (root / "pm/__init__.py").write_text(
         "from hermes_cli.probe import event\n"
-        "def sync_venv(*, explicit, project_root, evict_incompatible_plugins):\n"
+        "def sync_venv(*, extras=None, explicit, project_root, evict_incompatible_plugins):\n"
         "    assert explicit and evict_incompatible_plugins\n"
-        "    event('prepare')\n"
+        "    event('prepare', extras=extras)\n"
     )
     (root / "pm/receipt.py").write_text(
         "from contextlib import nullcontext\n"
@@ -53,6 +53,7 @@ def transition(tmp_path):
         "from hermes_cli.probe import event\n"
         "ensure_tools_for_sync = lambda: event('tools')\n"
     )
+    (pm_package / "extras.py").write_text("legacy_selection = lambda root: ['all', 'fal']\n")
     (package / "probe.py").write_text(
         "import json, os, pathlib, sys\n"
         "def event(name, **values):\n"
@@ -66,6 +67,7 @@ def transition(tmp_path):
         "import os, sys\n"
         "from pathlib import Path\n"
         "selected_venv = lambda root: Path(sys.executable).parent.parent\n"
+        "runtime_facts_path = lambda root: root / 'pm-facts.json'\n"
         f"project_python = lambda root: Path({str(selected_python)!r})\n"
         "activation_environment = lambda root: {**os.environ, 'PYTHONPATH': str(root)}\n"
         "def activate_dependencies(root):\n"
@@ -202,6 +204,7 @@ def test_old_process_new_git_tree_completes_in_fresh_python(transition, tmp_path
     by_name = {event["name"]: event for event in events}
     assert by_name["activate"]["pid"] == by_name["build"]["pid"]
     assert by_name["prepare"]["pid"] != by_name["build"]["pid"]
+    assert by_name["prepare"]["extras"] == ["all", "fal"]
     assert Path(by_name["build"]["python"]).is_relative_to(root.parent / "selected-python")
     assert by_name["build"]["pid"] == by_name["maintenance"]["pid"] == by_name["restart"]["pid"]
     assert by_name["maintenance"]["snapshots"] == {"work": "work-before"}

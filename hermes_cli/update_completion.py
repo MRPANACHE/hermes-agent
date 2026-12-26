@@ -154,7 +154,7 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
             # before either the old updater or launch has migrated the venv.
             extras = legacy_selection(root) if not runtime_facts_path(root).is_file() else None
             # An update never fails because of a plugin: misfits are disabled and reported.
-            pm.sync_venv(extras, explicit=True, project_root=root, evict_incompatible_plugins=True)
+            pm.sync_venv(extras=extras, explicit=True, project_root=root, evict_incompatible_plugins=True)
         finally:
             request["pm_receipt"] = receipt.last_for_update(update_id)
             _write_json(request_path, request)
