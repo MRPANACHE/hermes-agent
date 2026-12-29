@@ -739,6 +739,7 @@ export const fr: Translations = {
       "Archiver le tableau '{name}' ? Il sera déplacé vers boards/_archived/ pour pouvoir être récupéré plus tard. Les tâches de ce tableau n'apparaîtront plus nulle part dans l'UI.",
     archiveBoardTitle: "Archiver ce tableau",
     boardSwitcherHint: "Les tableaux vous permettent de séparer des flux de travail indépendants",
+    boardUnreadable: "illisible",
     taskCreatedWarning: "Tâche créée, mais: ",
     moveFailed: "Échec du déplacement: ",
     bulkFailed: "Lot: ",

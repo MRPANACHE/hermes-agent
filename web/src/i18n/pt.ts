@@ -740,6 +740,7 @@ export const pt: Translations = {
       "Arquivar o quadro '{name}'? Será movido para boards/_archived/ para que possa recuperá-lo mais tarde. As tarefas deste quadro deixarão de aparecer em qualquer parte da interface.",
     archiveBoardTitle: "Arquivar este quadro",
     boardSwitcherHint: "Os quadros permitem-lhe separar fluxos de trabalho não relacionados",
+    boardUnreadable: "ilegível",
     taskCreatedWarning: "Tarefa criada, mas: ",
     moveFailed: "Falha ao mover: ",
     bulkFailed: "Em lote: ",

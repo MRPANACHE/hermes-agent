@@ -738,6 +738,7 @@ export const ja: Translations = {
       "ボード「{name}」をアーカイブしますか？ボードは boards/_archived/ に移動され、後で復元できます。このボード上のタスクは UI のどこにも表示されなくなります。",
     archiveBoardTitle: "このボードをアーカイブ",
     boardSwitcherHint: "ボードを使うと、関連のない作業の流れを分けられます",
+    boardUnreadable: "読み取り不可",
     taskCreatedWarning: "タスクは作成されましたが: ",
     moveFailed: "移動に失敗しました: ",
     bulkFailed: "一括処理: ",

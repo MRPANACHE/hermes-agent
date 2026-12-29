@@ -167,11 +167,7 @@ def _bundled_manifest_cache():
     return {}
 
 
-@pytest.mark.platforms("posix")  # a mode-000 folder is unreadable only on POSIX
-@pytest.mark.parametrize("plugin", _plugins())
-def test_every_plugin_list_reader_gives_the_loaders_verdict(
-    tmp_path, monkeypatch, plugin, _bundled_manifest_cache,
-):
+def _assert_one_verdict(tmp_path, monkeypatch, plugin, _bundled_manifest_cache):
     import hermes_constants
     import hermes_yaml as yaml
     from hermes_cli import plugins as plugins_mod
@@ -230,3 +226,12 @@ def test_every_plugin_list_reader_gives_the_loaders_verdict(
                 for tree in trees:
                     tree.chmod(stat.S_IRWXU)
     assert not failures, (sorted({(f[0], f[3]) for f in failures}), failures[:3])
+
+
+# The runner gives each file one time budget; ``test_plugin_identity_property_tail.py`` runs the other half.
+@pytest.mark.platforms("posix")  # a mode-000 folder is unreadable only on POSIX
+@pytest.mark.parametrize("plugin", _plugins()[::2])
+def test_every_plugin_list_reader_gives_the_loaders_verdict(
+    tmp_path, monkeypatch, plugin, _bundled_manifest_cache,
+):
+    _assert_one_verdict(tmp_path, monkeypatch, plugin, _bundled_manifest_cache)

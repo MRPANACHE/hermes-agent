@@ -366,6 +366,19 @@ function BoardSettingsDialog({ board, onClose }: { board: BoardMeta | null; onCl
   )
 }
 
+// Live task count, or a note when the board DB cannot be read.
+function BoardCount({ className, meta }: { className: string; meta?: BoardMeta }) {
+  const k = useKanban()
+
+  if (meta?.unreadable) {
+    return <span className={`${className} text-ds-warning`}>{k.boardUnreadable}</span>
+  }
+
+  return typeof meta?.total === 'number' ? (
+    <span className={`${className} tabular-nums text-(--ui-text-quaternary)`}>{meta.total}</span>
+  ) : null
+}
+
 export function BoardSwitcher() {
   const k = useKanban()
   // Delete reuses the app-wide label, the way sessions and profiles do.
@@ -430,7 +443,7 @@ export function BoardSwitcher() {
         <Tip label={k.switchBoard}>
           <DropdownMenuTrigger asChild>
             <Button
-              aria-label={`${k.board}: ${label}`}
+              aria-label={[`${k.board}: ${label}`, current?.unreadable && k.boardUnreadable].filter(Boolean).join(', ')}
               // The pinned tabs beside it scroll, so they give up width first and the current board
               // keeps its name, up to 16rem: a longer name truncates there, so the pins keep a share
               // of the row. max-w-full still truncates in a row narrower than that.
@@ -441,9 +454,7 @@ export function BoardSwitcher() {
               <Codicon className="shrink-0 text-(--ui-text-tertiary)" name="project" size="0.8125rem" />
               <span className="shrink-0 text-[0.6875rem] font-medium text-(--ui-text-tertiary)">{k.board}</span>
               <span className="min-w-0 max-w-[16rem] flex-1 truncate text-[0.75rem] font-medium leading-none">{label}</span>
-              {typeof current?.total === 'number' && (
-                <span className="text-[0.6875rem] tabular-nums text-(--ui-text-quaternary)">{current.total}</span>
-              )}
+              <BoardCount className="text-[0.6875rem]" meta={current} />
               <Codicon className="shrink-0 text-(--ui-text-tertiary)" name="chevron-down" size="0.8125rem" />
             </Button>
           </DropdownMenuTrigger>
@@ -455,9 +466,7 @@ export function BoardSwitcher() {
               onSelect={() => $boardSlug.set(meta.slug === boards.current ? '' : meta.slug)}
             >
               {meta.name || meta.slug}
-              {typeof meta.total === 'number' && (
-                <span className="text-[0.625rem] tabular-nums text-(--ui-text-quaternary)">{meta.total}</span>
-              )}
+              <BoardCount className="text-[0.625rem]" meta={meta} />
               {meta.slug === currentSlug && <Codicon className="ml-auto" name="check" size="0.8rem" />}
             </DropdownMenuItem>
           ))}

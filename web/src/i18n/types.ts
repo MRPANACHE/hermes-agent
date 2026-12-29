@@ -871,6 +871,7 @@ export interface Translations {
     archiveBoardConfirm: string;
     archiveBoardTitle: string;
     boardSwitcherHint: string;
+    boardUnreadable: string;
     taskCreatedWarning: string;
     moveFailed: string;
     bulkFailed: string;

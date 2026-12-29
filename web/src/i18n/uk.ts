@@ -740,6 +740,7 @@ export const uk: Translations = {
       "Архівувати дошку «{name}»? Її буде переміщено до boards/_archived/, тож пізніше її можна відновити. Задачі цієї дошки більше не з'являтимуться в інтерфейсі.",
     archiveBoardTitle: "Архівувати цю дошку",
     boardSwitcherHint: "Дошки дозволяють розділяти непов'язані потоки роботи",
+    boardUnreadable: "не читається",
     taskCreatedWarning: "Задачу створено, але: ",
     moveFailed: "Переміщення не вдалося: ",
     bulkFailed: "Масова дія: ",

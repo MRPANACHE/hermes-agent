@@ -739,6 +739,7 @@ export const af: Translations = {
       "Argiveer bord '{name}'? Dit sal na boards/_archived/ geskuif word sodat u dit later kan herstel. Take op hierdie bord sal nie meer in die UI verskyn nie.",
     archiveBoardTitle: "Argiveer hierdie bord",
     boardSwitcherHint: "Borde laat u toe om onverwante werkstrome te skei",
+    boardUnreadable: "onleesbaar",
     taskCreatedWarning: "Taak geskep, maar: ",
     moveFailed: "Skuif het misluk: ",
     bulkFailed: "Grootmaat: ",

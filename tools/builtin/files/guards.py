@@ -10,7 +10,9 @@ deny), ``_check_binary_document_write``, ``_check_protected_instruction_write``
 whole-file overwrite of content this task never saw or that changed since.
 """
 
+import contextlib
 import fnmatch
+import functools
 import os
 import unicodedata
 from pathlib import Path
@@ -29,6 +31,42 @@ from terminal_backends.workspace_paths import (
     _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.builtin.files.tracking import _file_version
 import itertools
+import logging
+
+logger = logging.getLogger(__name__)
+
+# The PR-working-copy allowance lives in its own module, and this module is imported by the file tools: a helper
+# that cannot load must not take write_file and patch out of the session. Then ONLY the allowance lapses: every
+# instruction-file write asks, as before the allowance existed, and the log says so.
+try:
+    from tools.instruction_worktree_writes import (
+        granted_path as instruction_granted_path, grant_scope as _instruction_grant_scope,
+        pr_worktree_write_allowed, registration_write_reason)
+except Exception as _helper_error:  # health: allow BLE001 -- any load failure must degrade to "ask"
+    logger.warning(
+        "instruction_worktree_writes did not load (%s: %s): writes to instruction files in a PR working copy "
+        "ask for approval again until it is repaired", type(_helper_error).__name__, _helper_error)
+
+    def pr_worktree_write_allowed(filepath: str, task_id: str = "default") -> bool:
+        return False
+
+    def registration_write_reason(filepath: str, task_id: str = "default") -> str | None:
+        return None
+
+    def instruction_granted_path(filepath: str, entry: bool = False) -> str | None:
+        return None
+
+    def _instruction_grant_scope():
+        return contextlib.nullcontext()
+
+
+def instruction_grants(func):
+    """Decorator for write_file / patch: paths the PR-working-copy allowance grants live for this call only."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with _instruction_grant_scope():
+            return func(*args, **kwargs)
+    return wrapper
 
 # Prefixes matched after realpath. macOS: /private/var mirrors /var — block the
 # sensitive subtrees only; a blanket "/private/var/" refuses every temp-file
@@ -357,14 +395,32 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     return timed_out if timed else denied
 
 
-def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:
+def _check_protected_instruction_write(paths: list[str], task_id: str = "default",
+                                       moves: tuple[tuple[str, str], ...] = ()) -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
-    the ENTIRE multi-file patch (one prompt, all-or-nothing)."""
+    the ENTIRE multi-file patch (one prompt, all-or-nothing). ``moves``: the (source, destination) pairs of
+    a patch, whose paths are in ``paths`` too."""
     enabled, extra = _protected_instruction_config()
     if not enabled:
         return None
-    reasons = [r for r in (_protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra)
-                           for p in paths) if r]
+    # A working copy for a PR that is no live instruction source needs no approval (operator decision
+    # 2026-11-23); every other path, mixed patches included, keeps asking.
+    def reason_for(path: str) -> str | None:
+        return _protected_instruction_reason(path, task_id, enabled=enabled, extra_patterns=extra)
+
+    # A move passes only with BOTH ends in a PR working copy. One that crosses that boundary asks as a whole.
+    crossing: set[str] = set()
+    for src, dst in moves:
+        if (reason_for(src) or reason_for(dst)) and not (
+                pr_worktree_write_allowed(src, task_id) and pr_worktree_write_allowed(dst, task_id)):
+            crossing.update((src, dst))
+    reasons = []
+    for p in paths:
+        # A ``.git`` entry or ``.git/worktrees`` path is the evidence that a directory is a worktree: always asks.
+        if registration := registration_write_reason(p, task_id):
+            reasons.append(registration)
+        elif (reason := reason_for(p)) and (p in crossing or not pr_worktree_write_allowed(p, task_id)):
+            reasons.append(reason)
     if not reasons:
         return None
     return _request_protected_instruction_approval(reasons, task_id)

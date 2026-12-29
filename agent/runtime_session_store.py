@@ -526,7 +526,14 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 self._record_failure(exc)
                 raise
             self.journal = candidate
-            result = self.retry_pending()[0]
+            try:
+                result = self.retry_pending()[0]
+            except TimeoutError as exc:
+                if operation != 'session.sidecars' or str(exc) != 'worker_receipt_timeout':
+                    raise
+                # Sidecar receipts are durable and have no post-commit hook or lease result.
+                # Retry the frozen sequence once; every other ambiguous operation stays sticky.
+                result = self.retry_pending()[0]
             if isinstance(result, dict) and 'annotation_pages' in result:
                 result = self._read_annotation_pages(entry['sequence'], result)
             return result

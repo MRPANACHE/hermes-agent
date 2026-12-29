@@ -31,6 +31,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from gateway.platforms.helpers import TABLE_SEPARATOR_RE
+
 # Slack Block Kit hard limits (https://docs.slack.dev/reference/block-kit/blocks)
 MAX_BLOCKS = 50
 MAX_SECTION_TEXT = 3000
@@ -52,7 +54,6 @@ _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _ORDERED_RE = re.compile(r"^(\s*)(\d+)[.)]\s+(.*)$")
 _BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 _QUOTE_RE = re.compile(r"^\s{0,3}>\s?(.*)$")
-_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)+\|?\s*$")
 
 
 def _is_list_line(line: str) -> bool:
@@ -434,7 +435,7 @@ def render_blocks(markdown: str, mrkdwn_fn=None) -> Optional[list[Block]]:
                 continue
 
             # Pipe table: current line has a pipe AND next line is a separator
-            if "|" in line and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1]):
+            if "|" in line and i + 1 < n and TABLE_SEPARATOR_RE.match(lines[i + 1]):
                 flush_para()
                 header_row = line
                 sep_line = lines[i + 1]

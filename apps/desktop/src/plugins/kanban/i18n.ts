@@ -174,6 +174,7 @@ type KanbanMessages = {
   /** Tooltip on the page-header trigger — names the ACTION, since the visible
    *  text is the board's own name and reads as a static label otherwise. */
   switchBoard: string
+  boardUnreadable: string
   pinBoard: string
   unpinBoard: string
   /** Accessible name of the pinned-tab strip. */
@@ -412,6 +413,7 @@ export const en: KanbanMessages = {
   board: 'Board',
   newBoard: 'New board',
   switchBoard: 'Switch board',
+  boardUnreadable: 'unreadable',
   pinBoard: 'Pin board',
   unpinBoard: 'Unpin board',
   pinnedBoards: 'Pinned boards',
@@ -644,6 +646,7 @@ const ja: KanbanMessages = {
   board: 'ボード',
   newBoard: '新しいボード',
   switchBoard: 'ボードを切り替え',
+  boardUnreadable: '読み取り不可',
   pinBoard: 'ボードを固定',
   unpinBoard: 'ボードの固定を解除',
   pinnedBoards: '固定したボード',
@@ -874,6 +877,7 @@ const zh: KanbanMessages = {
   board: '面板',
   newBoard: '新建面板',
   switchBoard: '切换面板',
+  boardUnreadable: '无法读取',
   pinBoard: '固定面板',
   unpinBoard: '取消固定面板',
   pinnedBoards: '已固定面板',
@@ -1103,6 +1107,7 @@ const zhHant: KanbanMessages = {
   board: '面板',
   newBoard: '新增面板',
   switchBoard: '切換面板',
+  boardUnreadable: '無法讀取',
   pinBoard: '釘選面板',
   unpinBoard: '取消釘選面板',
   pinnedBoards: '已釘選面板',
