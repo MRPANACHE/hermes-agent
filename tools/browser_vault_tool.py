@@ -20,6 +20,10 @@ paid per request) and available wherever a browser is. Its actions:
   password never appears in tool results, logs, or the session DB, and its
   exact bytes are registered with the browser-result redaction boundary so
   no later browser tool call can echo them back to the model.
+  When the form lives in a cross-origin frame (a frameset or embedded login;
+  out-of-process, or same-site in the page's own process), the write goes into
+  that frame only if the frame's OWN origin exactly matches the item; the top
+  page's origin never authorises it.
 - ``enter_code`` → a one-time code for the current page: minted from a saved
   login's authenticator key (same origin binding as ``fill``, checked before
   the code is generated) or typed by the user into their surface's prompt.
@@ -158,6 +162,7 @@ class _CheckedPage:
     origin: str
     session: Optional[str] = None
     page: Optional[BrowserBackend] = None
+    frame: Optional[dict[str, Any]] = None
 
 
 def _holds_checked_session(task_id: str, checked: Optional[str]) -> bool:
@@ -170,7 +175,7 @@ def _holds_checked_session(task_id: str, checked: Optional[str]) -> bool:
 
 
 @contextmanager
-def _stamps_removed(task_id: str, nonce: str) -> Generator[None, None, None]:
+def _stamps_removed(task_id: str, nonce: str, frame: Optional[dict[str, Any]] = None) -> Generator[None, None, None]:
     """Remove the stamps of the inspection ``nonce`` on every exit of the operation that made them.
 
     Each operation stamps under its own attribute name, so nothing else ever removes them, and a
@@ -184,7 +189,7 @@ def _stamps_removed(task_id: str, nonce: str) -> Generator[None, None, None]:
     try:
         yield
     finally:
-        _eval_js(task_id, build_unstamp_js(nonce))
+        _eval_js(task_id, build_unstamp_js(nonce), **_in_frame(frame))
 
 
 @contextmanager
@@ -226,19 +231,26 @@ def _eval_channel(task_id: str) -> tuple[BrowserBackend | None, str | None, dict
     return page, pin.session, None
 
 
-def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
+def _eval_js(task_id: str, expression: str, frame: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Evaluate NON-SECRET JS on the current page (inspection, origin reads): on the plugin browser
     holding the task's page, else over the task's CDP supervisor. Without either the call reports it."""
     page, session, refusal = _eval_channel(task_id)
     if refusal is not None:
         return refusal
     if page is not None:
+        if frame:
+            return {"success": False, "error": "frame writes need the supervised CDP session, not a plugin page"}
         return _page_eval(page, task_id, expression, secret=False)
     supervisor = _ensure_supervisor(task_id)
     if supervisor is None:
         return {"success": False, "error": "no supervised browser session for this task; open the page with "
                                            "browser_exec first"}
-    sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False)
+    sup = supervisor.evaluate_runtime(
+        expression,
+        session_id=frame["session_id"] if frame else session,
+        context_id=frame.get("context_id") if frame else None,
+        await_promise=False,
+    )
     if sup.get("ok"):
         return {"success": True, "result": sup.get("result")}
     return {"success": False, "error": str(sup.get("error") or "evaluate failed")}
@@ -268,8 +280,10 @@ def _ensure_supervisor(task_id: str):
         return None
 
 
-def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
+def _eval_js_secret(task_id: str, expression: str, frame: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Evaluate a SECRET-BEARING JS expression. Supervisor CDP-WS only.
+    ``frame`` runs it inside that cross-origin frame (OOPIF session, or isolated world of an in-process
+    frame) instead of the top page; a plugin page backend never carries a frame write.
 
     Fails closed: there is deliberately NO subprocess path, because that would
     place the expression — and therefore the credential bytes — in argv,
@@ -305,10 +319,18 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
         return taken
 
     if page is not None:
+        if frame:
+            return {"success": False, "error_type": "supervisor_required",
+                    "error": "A frame fill needs the supervised CDP session; nothing was written."}
         return _page_eval(page, task_id, expression, secret=True)
     assert supervisor is not None
     try:
-        sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False)
+        sup = supervisor.evaluate_runtime(
+            expression,
+            session_id=frame["session_id"] if frame else session,
+            context_id=frame.get("context_id") if frame else None,
+            await_promise=False,
+        )
     except Exception as exc:  # health: allow BLE001 -- its text can quote the expression, i.e. the secret
         logger.debug("vault fill: secret-bearing evaluate raised %s", type(exc).__name__)
         return {"success": False, "error_type": "eval_failed",
@@ -415,6 +437,23 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
     return _CheckedPage(normalize_origin(str(focused.get("url") or "")), focused.get("session_id"))
 
 
+def _focus_bound_frames(task_id: str, allowed: list[str], kind: str) -> list[dict[str, Any]]:
+    """Cross-origin frames (out-of-process, or same-site in the tab's own process) whose own origin is exactly
+    one of ``allowed`` and that hold a ``kind`` form, checked inside each frame. A frameset login (top page on
+    one origin, the form in a frame on another) is only reachable this way. Empty for a plugin page backend,
+    without a supervisor, or when no frame matches."""
+    if _page_backend(task_id) is not None or not allowed:
+        return []
+    try:
+        supervisor = _ensure_supervisor(task_id)
+    except Exception:  # health: allow BLE001 -- no supervisor means no frame route
+        supervisor = None
+    if not callable(getattr(supervisor, "focus_frame", None)):
+        return []
+    found = supervisor.focus_frame(list(allowed), accept=_TAB_PROBES.get(kind))
+    return list(found.get("frames") or []) if found.get("ok") else []
+
+
 def _current_page_check(task_id: str) -> Optional[_CheckedPage]:
     """The current page's origin, read on the channel current now (the plugin page, or the session the
     supervisor holds) and returned with it. The read is pinned to that channel, so a reconnect or a
@@ -459,7 +498,7 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
     when its origin is one of the item's saved origins, else the refusal to return. Manager items may
     bind several websites; matching is exact and nothing wildcard or parent-domain is inferred. The
     caller pins the checked session and hands the origin to ``build_fill_js``, which re-asserts it
-    inside the page immediately before the write (navigation between check and fill)."""
+        inside the page immediately before the write (navigation between check and fill)."""
     allowed = saved_origins(meta)
     if not allowed:
         return {"success": False, "error_type": "no_origin",
@@ -467,15 +506,33 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
                          "the site they were saved for."}
     # One call over every saved origin, so the tab browser_exec drives wins on whichever of them it is on.
     origins = allowed[0] if len(allowed) == 1 else tuple(allowed)
-    page = _focus_bound_origin(task_id, origins, probe_kind) or _current_page_check(task_id)
+    page = _focus_bound_origin(task_id, origins, probe_kind)
+    if page:
+        return page
+    frames = _focus_bound_frames(task_id, allowed, probe_kind)
+    if len(frames) == 1:
+        supervisor = _ensure_supervisor(task_id)
+        session = supervisor.current_page_session() if supervisor is not None else None
+        return _CheckedPage(frames[0]["origin"], session=session, frame={
+            "session_id": frames[0]["session_id"], "context_id": frames[0].get("context_id")})
+    if len(frames) > 1:
+        return {"success": False, "error_type": "ambiguous_frame",
+                "error": (f"Refused: {len(frames)} frames on {', '.join(sorted({f['origin'] for f in frames}))} hold "
+                          "the form, so it is unclear which one to fill. Close the extra tab or frame and retry.")}
+    page = _current_page_check(task_id)
     if page is None:
         return _unreadable_page_refusal(task_id, "Could not determine the current page origin. Navigate to the login page first.")
     if page.origin not in allowed:
         return {"success": False, "error_type": "origin_mismatch",
                 "error": (f"Refused: current page origin ({page.origin}) does not match the vault item's bound "
-                          f"origin(s) ({', '.join(allowed)}). Vault fills only run on the exact origin(s) the "
-                          "credential was saved for.")}
+                          f"origin(s) ({', '.join(allowed)}), and no frame on the page is on one of those origins "
+                          "with the form. Vault fills only run on the exact origin(s) the credential was saved for.")}
     return page
+
+
+def _in_frame(frame: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Keyword args routing an eval into a cross-origin frame (none for the top page)."""
+    return {"frame": frame} if frame else {}
 
 
 # ---------------------------------------------------------------------------
@@ -661,7 +718,7 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
             if page.get("error_type") == "origin_mismatch":
                 page["next"] = ("If this page asks for the code of a different account, call enter_code without a "
                                 "handle so the user is asked.")
-            return json.dumps(page)
+                return json.dumps(page)
     else:
         _focus_bound_origin(effective_task_id, "", "otp")
         page = _current_page_check(effective_task_id)
@@ -671,12 +728,13 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
         if unpinned is not None:
             return json.dumps(unpinned)
         nonce = secrets.token_hex(8)
-        with _stamps_removed(effective_task_id, nonce):
-            return _enter_code_on_page(backend, handle, meta, page.origin, effective_task_id, nonce)
+        with _stamps_removed(effective_task_id, nonce, frame=page.frame):
+            return _enter_code_on_page(backend, handle, meta, page.origin, effective_task_id, nonce,
+                                       frame=page.frame)
 
 
 def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effective_task_id: str,
-                        nonce: str) -> str:
+                        nonce: str, *, frame: Optional[dict[str, Any]] = None) -> str:
     """Inspect the page for its code field (stamping under ``nonce``) and write the code (minted, else
     asked of the user)."""
     from agent.redact import register_vault_redaction_value
@@ -686,7 +744,7 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
                                               classify_otp_controls)
 
     site = origin.split("://", 1)[-1]
-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
+    inspect = _eval_js(effective_task_id, build_inspection_js(nonce), **_in_frame(frame))
     raw_controls = _parse_json_result(inspect.get("result")) if inspect.get("success") else None
     if isinstance(raw_controls, str):
         raw_controls = _parse_json_result(raw_controls)
@@ -699,7 +757,8 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
     def write(code: str, source: str) -> str:
         register_vault_redaction_value(code)
         fills = build_otp_fills(otp_controls, code)
-        result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce))
+        result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce),
+                                 **_in_frame(frame))
         del code
         if not result.get("success"):
             failed = {"success": False, "error": str(result.get("error") or "fill failed")[:200]}
@@ -712,8 +771,11 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
         if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
             return json.dumps({"success": False, "error_type": "origin_changed", "error": "The page navigated before the code could be entered. Nothing was written."})
         filled = int(parsed.get("filled", 0)) if isinstance(parsed, dict) else 0
-        return json.dumps({"success": bool(filled), "filled_fields": filled, "origin": origin, "source": source,
-                           "next": "Submit the form (many sites auto-submit when the last digit lands)."})
+        out = {"success": bool(filled), "filled_fields": filled, "origin": origin, "source": source,
+               "next": "Submit the form (many sites auto-submit when the last digit lands)."}
+        if frame:
+            out["in_frame"] = True
+        return json.dumps(out)
 
     if meta is not None:  # a saved login on its bound origin: mint + write inside the backend's fill_context
         written = write_backend_code(backend, handle, meta, origin, lambda code: write(code, backend.name))
@@ -787,8 +849,9 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
         if refusal is not None:
             return json.dumps(refusal)
         nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
-        with _stamps_removed(effective_task_id, nonce):
-            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier)
+        with _stamps_removed(effective_task_id, nonce, frame=page.frame):
+            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce,
+                                    with_identifier, frame=page.frame)
 
 
 def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
@@ -1058,7 +1121,7 @@ def _typing_channel(task_id: str) -> CDPSupervisor | None:
 
 
 def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce: str,
-              secret: dict[str, str]) -> dict[str, Any]:
+              secret: dict[str, str], *, frame: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Write the fields with the JS fill script (no CDP channel: page/plugin backends).
 
     Returns ``{"success": True}`` or a refusal dict ready to be serialised: the caller does not have
@@ -1067,7 +1130,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
     from agent.vault_login_classifier import build_fill_js
     from agent.vault_store import scrub_secret_from_text
 
-    fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce))
+    fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce),
+                                  **_in_frame(frame))
     if not fill_result.get("success"):
         out = {"success": False, "error": scrub_secret_from_text(str(fill_result.get("error") or "fill failed"), secret)}
         if fill_result.get("error_type"):
@@ -1088,7 +1152,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
     return {"success": True}
 
 
-def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origin: str) -> dict[str, Any]:
+def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origin: str,
+               *, frame: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Poll the filled controls until the page has kept every value for ``_FILL_VERIFY_STABLE_S``.
 
     A miss resets the window; a fill that has not landed in full by ``_FILL_VERIFY_CEILING_S`` is
@@ -1110,7 +1175,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
     while True:
         time.sleep(_FILL_VERIFY_INTERVAL_S)
         verify = _eval_js_secret(task_id, build_fill_verify_js(fills, nonce=nonce, expected_origin=page_origin,
-                                                               unstamp=False))
+                                                               unstamp=False), **_in_frame(frame))
         moved = _channel_refusal(verify)
         if moved is not None:
             return moved
@@ -1143,10 +1208,13 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
 
 
 def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
-                     nonce: str, with_identifier: bool = False) -> str:
+                     nonce: str, with_identifier: bool = False, *, frame: Optional[dict[str, Any]] = None) -> str:
+    """Inspect the page, resolve the item's secret and write it; runs inside the backend's fill_context
+    after the origin guard passed. ``with_identifier`` also writes the login's (non-secret) identifier.
+    ``frame``: inspect and write inside that cross-origin frame (its origin is ``page_origin``)."""
     """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
     the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
-    login's (non-secret) identifier."""
+    login's (non-secret) identifier. ``frame`` routes the operation to a checked cross-origin frame."""
     from agent.redact import register_vault_redaction_value
     from agent.vault_login_classifier import (
         ClassifiedLoginControl,
@@ -1160,10 +1228,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         select_password_fill,
     )
     from agent.vault_backends import UnlockRequired
-    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
+    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS
 
     # ── Inspect + classify page controls ────────────────────────────────────
-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
+    inspect = _eval_js(effective_task_id, build_inspection_js(nonce), **_in_frame(frame))
     if not inspect.get("success"):
         return json.dumps(
             {"success": False, "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"}
@@ -1224,7 +1292,9 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     # asserted immediately before every single keystroke (build_focus_js) and the value is read
     # back after it. A page backend (plugin browser) has no CDP channel: that path stays on JS.
     supervisor = _typing_channel(effective_task_id)
-    trusted = supervisor is not None and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True
+    # A frame fill never types: trusted input goes to the focused element of the top page.
+    trusted = (frame is None and supervisor is not None
+               and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True)
     # Only a login's identifier is typed: Input.insertText lands wherever focus is when the browser
     # processes it, and a frame inside a closed shadow root (which no page script can see) can take
     # focus after the check. The password, card and address values go by the guarded JS write,
@@ -1241,11 +1311,11 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         if not typed.get("ok"):
             return json.dumps({k: v for k, v in typed.items() if k != "ok"})
     else:
-        written = _js_write(effective_task_id, fills, page_origin, nonce, secret)
+        written = _js_write(effective_task_id, fills, page_origin, nonce, secret, frame=frame)
         if not written.get("success"):
             return json.dumps(written)
 
-    checked = _read_back(effective_task_id, fills, nonce, page_origin)
+    checked = _read_back(effective_task_id, fills, nonce, page_origin, frame=frame)
     if not checked.get("success"):
         return json.dumps(checked)
     landed = int(checked["landed"])
@@ -1253,6 +1323,8 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
 
     out = {"success": True, "filled_fields": landed, "backend": backend.name,
            "kind": meta.kind, "origin": page_origin}
+    if frame:
+        out["in_frame"] = True
     if meta.kind == "login":
         # The read-back passed, so every targeted field holds its value: the identifier was filled
         # exactly when one was targeted.
