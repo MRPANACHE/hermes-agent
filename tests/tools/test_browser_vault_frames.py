@@ -407,6 +407,31 @@ class TestEnterCodeOrigin:
         assert out["success"] is False and out["error_type"] == "origin_mismatch"
         assert browser.written == [] and asked == []
 
+    @pytest.mark.parametrize("refusal", ["no_origin", "ambiguous_frame"])
+    def test_any_other_refusal_ends_before_the_code_step(self, store, refusal):
+        """A refusal that is not a mismatch is returned as it is: no session pinned, no code minted or asked."""
+        from agent.vault_backends import unlock as unlock_mod
+        from tools import browser_vault_tool
+
+        meta = _add_login(store, origin=LOGIN, otp=True)
+        browser = FakeBrowser(TOP, frames={"S-a": (LOGIN, OTP_CONTROLS), "S-b": (LOGIN, OTP_CONTROLS)})
+        allowed = [] if refusal == "no_origin" else [LOGIN]
+        asked = []
+        unlock_mod.set_code_prompt_callback(lambda site, hint: asked.append(site) or "123456")
+        try:
+            with patch("agent.vault_backends.unlock.can_prompt_here", return_value=True), \
+                 patch.object(browser_vault_tool, "saved_origins", return_value=allowed), \
+                 patch.object(browser_vault_tool, "_pinned_page_session",
+                              wraps=browser_vault_tool._pinned_page_session) as pinned, \
+                 patch.object(browser_vault_tool, "write_backend_code") as mint:
+                _, out = _run(lambda: browser_vault_tool.browser_vault_enter_code(meta.id, task_id="t"), browser, store)
+        finally:
+            unlock_mod.set_code_prompt_callback(None)
+        assert out["success"] is False and out["error_type"] == refusal
+        pinned.assert_not_called()
+        mint.assert_not_called()
+        assert asked == [] and browser.written == []
+
     def test_code_refused_for_a_frame_on_another_origin(self, store):
         from tools import browser_vault_tool
 

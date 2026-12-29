@@ -498,7 +498,7 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
     when its origin is one of the item's saved origins, else the refusal to return. Manager items may
     bind several websites; matching is exact and nothing wildcard or parent-domain is inferred. The
     caller pins the checked session and hands the origin to ``build_fill_js``, which re-asserts it
-        inside the page immediately before the write (navigation between check and fill)."""
+    inside the page immediately before the write (navigation between check and fill)."""
     allowed = saved_origins(meta)
     if not allowed:
         return {"success": False, "error_type": "no_origin",
@@ -718,7 +718,7 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
             if page.get("error_type") == "origin_mismatch":
                 page["next"] = ("If this page asks for the code of a different account, call enter_code without a "
                                 "handle so the user is asked.")
-                return json.dumps(page)
+            return json.dumps(page)
     else:
         _focus_bound_origin(effective_task_id, "", "otp")
         page = _current_page_check(effective_task_id)
