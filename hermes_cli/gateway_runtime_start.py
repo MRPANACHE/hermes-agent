@@ -1,6 +1,7 @@
 """One detached-process primitive; callers must first prove owner/service absence."""
 from __future__ import annotations
 
+from functools import partial
 import importlib
 import os
 from pathlib import Path
@@ -220,23 +221,24 @@ def os_refusal(exc: OSError) -> str | None:
     return ": ".join(part for part in (code, exc.strerror) if part) or None
 
 
-def request_absent_gateway(home: Path, *, deadline: float, idle_exit: bool, waiting: dict[Path, None],
-                           sessions_only: bool = False, wait_for_drain: bool = False):
+def request_absent_gateway(home: Path, *, deadline: float, idle_exit: bool, waiting: dict[Path, float],
+                           asked_at: float, sessions_only: bool = False, wait_for_drain: bool = False):
     """``_start_absent_gateway``; with *wait_for_drain*, a service still stopping is waited on (None)."""
     try:
         return _start_absent_gateway(home, deadline=deadline, idle_exit=idle_exit, waiting=waiting,
-                                     sessions_only=sessions_only)
+                                     asked_at=asked_at, sessions_only=sessions_only)
     except RuntimeStartError as exc:
         # The socket can disappear before systemd finishes stopping. This is the
         # same pre-admission drain, not a failed fire or permission to replace it.
         if not wait_for_drain or exc.state != "draining":
             raise
+        waiting.clear()  # nothing was started: the stopping owner is not an awaited start
         time.sleep(min(0.1, remaining(deadline)))
         return None
 
 
-def _start_absent_gateway(home: Path, *, deadline: float, idle_exit: bool, waiting: dict[Path, None],
-                          sessions_only: bool):
+def _start_absent_gateway(home: Path, *, deadline: float, idle_exit: bool, waiting: dict[Path, float],
+                          asked_at: float, sessions_only: bool):
     """One native start decision; a service still stopping raises its drain verdict.
 
     Recheck ownership after service discovery. A profile served by a multiplexer
@@ -256,8 +258,13 @@ def _start_absent_gateway(home: Path, *, deadline: float, idle_exit: bool, waiti
     observed = runtime.discover_gateway_endpoint(home, timeout=remaining(deadline))
     if observed.state != "absent":
         if observed.state == "starting":
-            waiting[home] = None
+            waiting[home] = asked_at
         return None
+    # Before the start: a service manager may block on it until it fails. A start seen earlier is
+    # gone, and is not this one. In place: the caller reads ``waiting`` even when the start raises.
+    since = runtime._awaited_since(service, asked_at)
+    waiting.clear()
+    waiting[target] = since
     if service is not None:
         start_existing_gateway_service(service, deadline=deadline)
         return target, 0, None
@@ -312,6 +319,8 @@ def startup_failure_report(profile_home: Path, offset: int, status: int, pid: in
             text = log.read().decode("utf-8", errors="replace")
     except OSError:
         text = ""
+    from agent.redact import redact_sensitive_text
+    from agent.redaction.cut import hidden_head  # health: allow PLC0415 -- lazy like the redact import above
     lines = [line.rstrip() for line in text.splitlines()
              if line.strip() and not line.lstrip().startswith(_BANNER_PREFIXES)][-_TAIL_LINES:]
     if not lines:
@@ -320,9 +329,9 @@ def startup_failure_report(profile_home: Path, offset: int, status: int, pid: in
         from gateway.status import read_runtime_status
         status_file = read_runtime_status(profile_home / "gateway_state.json") or {}
         if status_file.get("exit_reason") and pid is not None and status_file.get("pid") == pid:
-            lines = [str(status_file["exit_reason"])[:2000]]
+            lines = [hidden_head(str(status_file["exit_reason"]), 2000,
+                                 partial(redact_sensitive_text, force=True, redact_url_credentials=True))]
             path = profile_home / "logs" / "gateway.log"
-    from agent.redact import redact_sensitive_text
     tail = redact_sensitive_text("\n".join(lines), force=True, redact_url_credentials=True)
     see = f'type "{path}"' if sys.platform == "win32" else f"tail -n 200 '{path}'"
     body = "\n".join("  " + line for line in tail.splitlines()) if tail else "  (it wrote no output)"

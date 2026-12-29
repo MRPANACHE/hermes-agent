@@ -6,6 +6,8 @@ import threading
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from cron import jobs
 from gateway import run, session_cron
 from gateway.config import GatewayConfig
@@ -106,15 +108,15 @@ def test_cron_submit_creation_waits_off_owner_loop_during_transcript_compaction(
             holder._WRITE_PATIENCE_S = 0.05
 
             entered, release = threading.Event(), threading.Event()
-            original_reconcile = messages_store._reconcile_display_orders
+            original_reconcile = messages_store.reconcile_display_orders
 
-            def hold_reconcile(current_holder, conn, session_id):
+            def hold_reconcile(*args):
                 entered.set()
                 if not release.wait(5):
                     raise AssertionError('compaction test hold was not released')
-                return original_reconcile(current_holder, conn, session_id)
+                return original_reconcile(*args)
 
-            monkeypatch.setattr(messages_store, '_reconcile_display_orders', hold_reconcile)
+            monkeypatch.setattr(messages_store, 'reconcile_display_orders', hold_reconcile)
             compacted, errors = [], []
 
             def compact():
@@ -170,6 +172,7 @@ def test_cron_submit_creation_waits_off_owner_loop_during_transcript_compaction(
             db.close()
 
 
+@pytest.mark.requires_wal  # the key check reads the archive on a pooled reader, ahead of the write
 def test_cron_submit_does_not_wait_for_archived_tool_bodies(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'model': {}, 'platform_toolsets': {'cli': []}})
@@ -201,20 +204,25 @@ def test_cron_submit_does_not_wait_for_archived_tool_bodies(tmp_path, monkeypatc
     holder._execute_write(seed)
     messages_store.append_message(holder, 'long', 'user', 'latest question')
     entered, competing, release = threading.Event(), threading.Event(), threading.Event()
-    reconcile = messages_store._reconcile_display_orders
+    reconcile = messages_store.reconcile_display_orders
     key = messages_store._display_dedupe_key
+    writing = threading.local()
 
     def at_reconcile(*args):
         entered.set()
         assert competing.wait(10)
-        return reconcile(*args)
+        writing.held = True
+        try:
+            return reconcile(*args)
+        finally:
+            writing.held = False
 
     def slow_archived_body(current_holder, row):
-        if row['role'] == 'tool' and row['content'] == body:
+        if getattr(writing, 'held', False) and row['role'] == 'tool' and row['content'] == body:
             assert release.wait(15), 'archived payload processing held the writer'
         return key(current_holder, row)
 
-    monkeypatch.setattr(messages_store, '_reconcile_display_orders', at_reconcile)
+    monkeypatch.setattr(messages_store, 'reconcile_display_orders', at_reconcile)
     monkeypatch.setattr(messages_store, '_display_dedupe_key', slow_archived_body)
 
     async def probe():

@@ -391,11 +391,11 @@ def _run_after_the_gate(monkeypatch, action):
 
     real, done = file_tools._check_approval_required_write, []
 
-    def hooked(paths, task_id="default"):
+    def hooked(paths, task_id="default", preview=None):
         if not done:
             done.append(True)
             action()
-        return real(paths, task_id)
+        return real(paths, task_id, preview)
 
     monkeypatch.setattr(file_tools, "_check_approval_required_write", hooked)
 
@@ -811,7 +811,7 @@ def approvals(unattended, monkeypatch):
 
     state = {"asked": [], "answer": None}
 
-    def ask(reasons, task_id="default"):
+    def ask(reasons, task_id="default", preview=None):
         state["asked"].append(list(reasons))
         return state["answer"]
 

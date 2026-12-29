@@ -175,15 +175,15 @@ def record_pr_guard(conn, task_id, evidence):
                             elapsed, task_id, task.assignee)
 
 
-def resolve_guard(conn, task_id, *, lane):
+def resolve_guard(conn, task_id, *, lane, board=None):
     """Resolve only an active-PR guard; stronger local guards never cause I/O."""
     from hermes_cli.kanban_db_dispatch import check_respawn_guard
-    reason = check_respawn_guard(conn, task_id, lane=lane)
+    reason = check_respawn_guard(conn, task_id, lane=lane, board=board)
     evidence = None
     if reason == "active_pr":
         evidence = collect_pr_evidence(conn, task_id)
         if evidence_current(conn, task_id, evidence):
-            reason = check_respawn_guard(conn, task_id, lane=lane, pr_states=evidence["states"])
+            reason = check_respawn_guard(conn, task_id, lane=lane, board=board, pr_states=evidence["states"])
     return reason, evidence
 
 
