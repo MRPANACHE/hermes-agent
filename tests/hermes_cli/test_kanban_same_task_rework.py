@@ -4,6 +4,7 @@ import time
 
 import pytest
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_dispatch as kbd
 
 
 @pytest.fixture
@@ -71,9 +72,38 @@ def test_auth_guard_still_precedes_rework(conn):
     assert kb.check_respawn_guard(conn, tid) == "blocker_auth"
 
 
-@pytest.mark.parametrize("outcome,expected", [("rate_limited", "rate_limit_cooldown"), ("completed", "recent_success")])
-def test_terminal_guards_precede_rework(conn, outcome, expected):
-    tid = rework(conn)
-    conn.execute("UPDATE task_runs SET outcome=?, ended_at=? WHERE id=(SELECT MAX(id) FROM task_runs WHERE task_id=?)", (outcome, int(time.time()) + 1, tid))
+def hit_rate_limit(conn, monkeypatch, tid, claim):
+    """Claim the card and let the dead-worker sweep book that run as a quota wall."""
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    claimed = claim(conn, tid, claimer=f"{kb._claimer_id().split(':', 1)[0]}:w1")
+    assert claimed is not None
+    conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (71900, tid))
     conn.commit()
-    assert kb.check_respawn_guard(conn, tid) == expected
+    kbd._record_worker_exit(71900, kb.KANBAN_RATE_LIMIT_EXIT_CODE << 8)
+    kbd.detect_crashed_workers(conn)
+    booked = conn.execute("SELECT outcome FROM task_runs WHERE id=?", (claimed.current_run_id,)).fetchone()
+    assert booked["outcome"] == "rate_limited"
+
+
+def test_rate_limit_cooldown_precedes_rework(conn, monkeypatch):
+    tid = rework(conn)
+    hit_rate_limit(conn, monkeypatch, tid, kb.claim_task)
+    assert kb.check_respawn_guard(conn, tid) == "rate_limit_cooldown"
+
+
+def test_review_run_stopped_on_a_rate_limit_is_held(conn, monkeypatch):
+    tid = kb.create_task(conn, title="review hits the wall", assignee="builder")
+    impl = kb.claim_task(conn, tid)
+    assert kb.request_review(conn, tid, summary="review", reviewer="reviewer", expected_run_id=impl.current_run_id)
+    hit_rate_limit(conn, monkeypatch, tid, kb.claim_review_task)
+    held = kb.get_task(conn, tid)
+    assert (held.status, held.assignee) == ("review", "reviewer")
+    assert kb.check_respawn_guard(conn, tid, lane="review") == "rate_limit_cooldown"
+
+
+def test_recent_success_precedes_rework(conn):
+    tid = rework(conn)
+    conn.execute("UPDATE task_runs SET outcome='completed', ended_at=? WHERE id=(SELECT MAX(id) FROM task_runs WHERE task_id=?)", (int(time.time()) + 1, tid))
+    conn.commit()
+    assert kb.check_respawn_guard(conn, tid) == "recent_success"

@@ -31,7 +31,7 @@ def test_service_handoff_drain_obeys_native_wait(tmp_path, monkeypatch, phase, w
     def discover(*args, **kwargs):
         if phase == 'discover':
             drain()
-        return object()
+        return services.ExistingService("systemd", ("true",))
 
     def start(*args, **kwargs):
         starts.append(True)
