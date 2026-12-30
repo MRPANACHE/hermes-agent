@@ -27,10 +27,10 @@ class Owner:
         self.db, self.legacy, self.sent = db, legacy, []
         current = _compression.WORKER_COMPRESSION_HANDLERS['compression.archive']
 
-        def archive(holder, conn, sid, payload):
+        def archive(holder, conn, sid, payload, **kwargs):
             if self.legacy and 'system_prompt' in payload:
                 raise AuthorityRefusal('invalid_params')
-            return current(holder, conn, sid, payload)
+            return current(holder, conn, sid, payload, **kwargs)
         monkeypatch.setitem(_compression.WORKER_COMPRESSION_HANDLERS, 'compression.archive', archive)
 
     def __call__(self, method, *, _attachment=None, **params):
