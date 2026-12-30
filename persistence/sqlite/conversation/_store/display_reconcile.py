@@ -135,8 +135,9 @@ def reconcile_display_orders(holder: Any, conn, session_id: str, check: DisplayC
 
 
 def _checked_rows_by_id(conn, ids: Iterable[int], check: DisplayCheck) -> Iterable[Iterable[Any]]:
-    old = sorted(row_id for row_id in ids if row_id <= check.upto)
-    fresh = sorted(row_id for row_id in ids if row_id > check.upto)
+    old, fresh = [], []
+    for row_id in sorted(ids):
+        (old if row_id <= check.upto else fresh).append(row_id)
     for columns, selected in ((_RECONCILE_COLUMNS, old), (_COLUMNS, fresh)):
         for chunk in _id_chunks(selected):
             yield conn.execute(f"SELECT {columns} FROM messages WHERE id IN ({_placeholders(chunk)}) AND {_WALKED_SQL} "

@@ -7,6 +7,7 @@ import pytest
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store import display_reconcile, messages
 from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.conversation._store.uid_projection import UID_INDEX
 
 SUMMARY = {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] s", "_compressed_summary": True}
 
@@ -140,6 +141,19 @@ def test_carrier_is_refolded_when_compaction_rewinds_its_original(tmp_path):
         row = db._read_one("SELECT * FROM messages WHERE id=?", (carrier,))
         assert row["display_identity"] == messages._display_identity(messages._display_dedupe_key(db, row))
         assert row["display_order"] == carrier
+
+
+def test_fresh_carrier_still_folds_without_uid_index(tmp_path):
+    with StoreHolder(tmp_path / "without-uid-index.db") as db:
+        create_session(db, "chat", source="desktop")
+        uid = "carried-user"
+        messages.append_messages_batch(db, "chat", [{"role": "user", "content": "original", "message_uid": uid}])
+        db._execute_write(lambda conn: conn.execute(f"DROP INDEX IF EXISTS {UID_INDEX}"))
+
+        messages.archive_and_compact(db, "chat", [{**SUMMARY, "message_uid": uid}])
+
+        old, fresh = db._read_all("SELECT display_order, display_identity FROM messages ORDER BY id")
+        assert tuple(old) == tuple(fresh)
 
 
 class _Rollback(Exception):

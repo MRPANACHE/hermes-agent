@@ -8,7 +8,7 @@ refuses any unknown operation. Handlers take the store holder and the transactio
 
 import json
 from functools import partial
-from typing import Any
+from typing import Any, Callable
 
 from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal
@@ -227,7 +227,7 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
     from ._context import worker_prompt, worker_row_role, worker_sidecars, worker_tail_role, worker_tool_names
     from ._compression import WORKER_COMPRESSION_HANDLERS, worker_archive
     from ._lifecycle import WORKER_LIFECYCLE_HANDLERS
-    handlers = {
+    handlers: dict[str, Callable[..., Any]] = {
         **WORKER_LIFECYCLE_HANDLERS,
         **WORKER_COMPRESSION_HANDLERS,
         'session.prompt': worker_prompt,
