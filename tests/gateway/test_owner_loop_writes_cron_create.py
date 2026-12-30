@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from cron import jobs
-from gateway import run, session_cron
+from gateway import run, session_cron, session_local
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
 from gateway.session_authority import SessionAuthority
@@ -173,78 +173,92 @@ def test_cron_submit_creation_waits_off_owner_loop_during_transcript_compaction(
 
 
 @pytest.mark.requires_wal  # the key check reads the archive on a pooled reader, ahead of the write
-def test_cron_submit_does_not_wait_for_archived_tool_bodies(tmp_path, monkeypatch):
+def test_real_cron_submit_waiting_on_large_legacy_compaction_is_admitted(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'model': {}, 'platform_toolsets': {'cli': []}})
-    db = storage_handle(tmp_path)
-    holder = raw_holder(db)
-    runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
-                             adapters={})
-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=db,
-                                 epoch=db.runtime.begin_epoch(instance_id='test'))
-    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
-    runner.session_authority = authority
-    create_session(holder, 'long', source='desktop')
-    body = 'archived output ' * 2048
-
-    def seed(conn):
-        for i in range(1200):
-            messages_store._insert_message_rows(holder, conn, 'long', [{'role': 'tool',
-                'content': body, 'tool_call_id': f'old-{i}', 'timestamp': float(i)}], prune_checkpoints=False)
-        duplicate = {'role': 'tool', 'content': 'carried output', 'tool_call_id': 'carry',
-                     'timestamp': 1300.0, 'message_uid': 'carried-tool'}
-        for _ in range(2):
-            messages_store._insert_message_rows(holder, conn, 'long', [duplicate.copy()], prune_checkpoints=False)
-        conn.execute("UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 'long'")
-        # A legacy/mutated row has no trustworthy cached key and must still be repaired.
-        conn.execute("UPDATE messages SET content = 'edited' WHERE tool_call_id = 'old-0'")
-        conn.execute("UPDATE messages SET display_identity = zeroblob(32), display_order = id "
-                     "WHERE id = (SELECT MAX(id) FROM messages WHERE tool_call_id = 'carry')")
-
-    holder._execute_write(seed)
-    messages_store.append_message(holder, 'long', 'user', 'latest question')
-    entered, competing, release = threading.Event(), threading.Event(), threading.Event()
-    reconcile = messages_store.reconcile_display_orders
-    key = messages_store._display_dedupe_key
-    writing = threading.local()
-
-    def at_reconcile(*args):
-        entered.set()
-        assert competing.wait(10)
-        writing.held = True
-        try:
-            return reconcile(*args)
-        finally:
-            writing.held = False
-
-    def slow_archived_body(current_holder, row):
-        if getattr(writing, 'held', False) and row['role'] == 'tool' and row['content'] == body:
-            assert release.wait(15), 'archived payload processing held the writer'
-        return key(current_holder, row)
-
-    monkeypatch.setattr(messages_store, 'reconcile_display_orders', at_reconcile)
-    monkeypatch.setattr(messages_store, '_display_dedupe_key', slow_archived_body)
-
-    async def probe():
-        compact = asyncio.create_task(asyncio.to_thread(messages_store.archive_and_compact,
-            holder, 'long', [{'role': 'user', 'content': '[summary]'}]))
-        try:
-            assert await asyncio.to_thread(entered.wait, 10)
-            competing.set()
-            receipt = await asyncio.wait_for(session_cron.operation(authority, 'submit', {
-                'job_id': job['id'], 'request_id': 'during-large-compaction', 'extra_prompt': None}), 5)
-            assert len(db.admissions.list(session_id=receipt['session_id'], pending_only=False)) == 1
-        finally:
-            competing.set()
-            release.set()
-            assert await compact == 1
-
     with jobs.use_cron_store(tmp_path / 'cron'):
         job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local', model='fixture')
-        asyncio.run(probe())
-    with holder._read_ctx() as conn:
-        assert conn.execute("SELECT count(*) FROM messages WHERE session_id = 'long' AND compacted = 1 "
-                            "AND display_identity IS NOT NULL").fetchone()[0] == 1203
-        assert conn.execute("SELECT content FROM messages WHERE tool_call_id = 'old-1'").fetchone()[0] == body
-        assert conn.execute("SELECT count(DISTINCT display_order) FROM messages "
-                            "WHERE tool_call_id = 'carry'").fetchone()[0] == 1
+        db = storage_handle(tmp_path)
+        holder = raw_holder(db)
+        runner = SimpleNamespace(_draining=False,
+                                 session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()), adapters={})
+        authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=db,
+                                     epoch=db.runtime.begin_epoch(instance_id='test'))
+        monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+        runner.session_authority = authority
+        create_session(holder, 'long', source='desktop')
+        body = 'archived output ' * 128
+
+        def seed(conn):
+            for i in range(2400):
+                messages_store._insert_message_rows(holder, conn, 'long', [{'role': 'tool',
+                    'content': body, 'tool_call_id': f'old-{i}', 'timestamp': float(i)}], prune_checkpoints=False)
+            duplicate = {'role': 'tool', 'content': 'carried output', 'tool_call_id': 'carry',
+                         'timestamp': 2500.0, 'message_uid': 'carried-tool'}
+            for _ in range(2):
+                messages_store._insert_message_rows(holder, conn, 'long', [duplicate.copy()], prune_checkpoints=False)
+            conn.execute("UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 'long'")
+            conn.execute("UPDATE messages SET content = ? WHERE tool_call_id = 'old-0'", (b'legacy blob',))
+            conn.execute("UPDATE messages SET display_identity = NULL, display_order = NULL "
+                         "WHERE session_id = 'long' AND compacted = 1")
+
+        holder._execute_write(seed)
+        messages_store.append_message(holder, 'long', 'user', 'latest question')
+        entered, competing, release = threading.Event(), threading.Event(), threading.Event()
+        reconcile = messages_store.reconcile_display_orders
+        key = messages_store._display_dedupe_key
+        commit = session_local.commit_local_session
+        writer = threading.local()
+
+        def guarded_key(holder, row):
+            if getattr(writer, 'reconciling', False):
+                assert row['role'] != 'tool', 'archived tool body re-read inside the compaction writer'
+            return key(holder, row)
+
+        def at_reconcile(*args):
+            writer.reconciling = True
+            entered.set()
+            try:
+                assert release.wait(10), 'cron did not reach its admission write'
+                return reconcile(*args)
+            finally:
+                writer.reconciling = False
+
+        def cron_commit(*args, **kwargs):
+            competing.set()
+            return commit(*args, **kwargs)
+
+        monkeypatch.setattr(messages_store, '_display_dedupe_key', guarded_key)
+        monkeypatch.setattr(messages_store, 'reconcile_display_orders', at_reconcile)
+        monkeypatch.setattr(session_local, 'commit_local_session', cron_commit)
+
+        async def probe():
+            compact = asyncio.create_task(asyncio.to_thread(messages_store.archive_and_compact,
+                holder, 'long', [{'role': 'user', 'content': '[summary]'}]))
+            try:
+                assert await asyncio.to_thread(entered.wait, 10), 'legacy compaction did not enter its writer'
+                submit = asyncio.create_task(session_cron.operation(authority, 'submit', {
+                    'job_id': job['id'], 'request_id': 'during-large-legacy-compaction', 'extra_prompt': None}))
+                try:
+                    assert await asyncio.to_thread(competing.wait, 5)
+                    assert not submit.done()
+                finally:
+                    release.set()
+                    receipt = await asyncio.wait_for(submit, 5)
+                admissions = db.admissions.list(session_id=receipt['session_id'], pending_only=False)
+                assert [row.admission_id for row in admissions] == [receipt['admission_id']]
+            finally:
+                release.set()
+                assert await compact == 1
+
+        try:
+            asyncio.run(probe())
+            with holder._read_ctx() as conn:
+                assert conn.execute("SELECT count(*) FROM messages WHERE session_id = 'long' AND compacted = 1 "
+                                    "AND display_identity IS NOT NULL").fetchone()[0] == 2403
+                assert conn.execute("SELECT content FROM messages WHERE tool_call_id = 'old-1'").fetchone()[0] == body
+                assert conn.execute("SELECT content FROM messages WHERE tool_call_id = 'old-0'").fetchone()[0] == b'legacy blob'
+                assert conn.execute("SELECT count(DISTINCT display_order) FROM messages "
+                                    "WHERE tool_call_id = 'carry'").fetchone()[0] == 1
+        finally:
+            db.close()
