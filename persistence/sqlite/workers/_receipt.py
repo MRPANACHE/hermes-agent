@@ -7,6 +7,7 @@ refuses any unknown operation. Handlers take the store holder and the transactio
 """
 
 import json
+from functools import partial
 from typing import Any
 
 from persistence.authority.vocabulary import admission_fingerprint
@@ -224,7 +225,7 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
                             sequence, operation, payload):
     """One closed durable mutation and receipt; never call a self-committing API here."""
     from ._context import worker_prompt, worker_row_role, worker_sidecars, worker_tail_role, worker_tool_names
-    from ._compression import WORKER_COMPRESSION_HANDLERS
+    from ._compression import WORKER_COMPRESSION_HANDLERS, worker_archive
     from ._lifecycle import WORKER_LIFECYCLE_HANDLERS
     handlers = {
         **WORKER_LIFECYCLE_HANDLERS,
@@ -244,9 +245,28 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
         **{name: (lambda holder, conn, sid, p, op=name: _worker_turn(holder, conn, sid, p, op))
            for name in ('turn.acquire', 'turn.renew')},
     }
-    return apply_worker_receipt(holder, epoch=epoch, execution_id=execution_id, session_id=session_id,
-                                generation=generation, sequence=sequence, operation=operation,
-                                payload=payload, handlers=handlers)
+    def apply():
+        return apply_worker_receipt(holder, epoch=epoch, execution_id=execution_id, session_id=session_id,
+                                    generation=generation, sequence=sequence, operation=operation,
+                                    payload=payload, handlers=handlers)
+
+    if operation != 'compression.archive':
+        return apply()
+
+    from ..conversation._store.display_reconcile import DisplayCheckStale, write_with_display_check
+
+    def write(check):
+        handlers['compression.archive'] = partial(worker_archive, display_check=check)
+        return apply()
+
+    # Let the canonical receipt path decide a replay; it normally never calls the handler.
+    if holder._read_one('SELECT 1 FROM worker_receipts WHERE execution_id=? AND sequence=?',
+                        (execution_id, sequence)) is not None:
+        try:
+            return write(None)
+        except DisplayCheckStale:
+            pass  # The observed receipt disappeared; precheck before the ordinary transaction.
+    return write_with_display_check(holder, session_id, write)
 
 
 def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation, sequence,

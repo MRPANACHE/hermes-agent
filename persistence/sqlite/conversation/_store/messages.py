@@ -27,7 +27,7 @@ from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import (
     carried_text, display_copy_order_sql, durable_copy, later_copy_ids, not_a_later_copy_sql,
 )
-from persistence.sqlite.conversation._store.display_reconcile import DisplayCheck, check_display_keys, reconcile_display_orders
+from persistence.sqlite.conversation._store.display_reconcile import DisplayCheck, reconcile_display_orders, write_with_display_check
 from persistence.sqlite.conversation._store.removed_copies import DigestCopies
 from persistence.sqlite.conversation._store.uid_projection import UidGroups, recall_visible_sql, resolve_uid_rows, slot_sql, uid_admit_sql
 from persistence.sqlite.conversation._store.uid_carry import (
@@ -782,7 +782,7 @@ def _archive_named_rows(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], covered: list[int], *,
     tail_count: int, carried_messages: Optional[list[dict[str, Any]]], patched_model_config: Any,
     patch: bool, merged_away: set[int], originals: dict, legacy: tuple, replacements: dict[int, int],
-    display_check: Optional[DisplayCheck] = None,
+    display_check: DisplayCheck,
 ) -> int:
     """Archive *covered* as summarized and clone every other active row after the new set.
 
@@ -876,13 +876,12 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
     above the watermark or left unnamed) is not cloned: the carried copy is its one live row and the
     original takes rewind flags (#137197).
     """
-    display_check = check_display_keys(holder, session_id)  # reads the whole chat: never under the writer
-    return _execute_transcript_write(holder, lambda conn: _archive_and_compact_on_conn(holder,
-        conn, session_id, compacted_messages, model_config_patch=model_config_patch,
-        watermark=watermark, lock_holder=lock_holder, tail_count=tail_count,
-        carried_messages=carried_messages, covered_ids=covered_ids,
-        unresolved_held=unresolved_held, held_for_cas=held_for_cas, system_prompt=system_prompt,
-        display_check=display_check), compacted_messages)
+    return write_with_display_check(holder, session_id, lambda check: _execute_transcript_write(
+        holder, lambda conn: _archive_and_compact_on_conn(holder, conn, session_id, compacted_messages,
+            model_config_patch=model_config_patch, watermark=watermark, lock_holder=lock_holder,
+            tail_count=tail_count, carried_messages=carried_messages, covered_ids=covered_ids,
+            unresolved_held=unresolved_held, held_for_cas=held_for_cas, system_prompt=system_prompt,
+            display_check=check), compacted_messages))
 
 
 def _archive_and_compact_on_conn(
@@ -891,7 +890,7 @@ def _archive_and_compact_on_conn(
         lock_holder: Optional[str] = None, tail_count: int = 0,
         carried_messages: Optional[list[dict[str, Any]]] = None, covered_ids: Optional[list[int]] = None, unresolved_held: Optional[list[dict[str, Any]]] = None,
         held_for_cas: Optional[list[dict[str, Any]]] = None, system_prompt: Optional[str] = None,
-        display_check: Optional[DisplayCheck] = None) -> int:
+        display_check: DisplayCheck) -> int:
     """:meth:`archive_and_compact` on the caller's write transaction (never commits). The owner
     and the worker/canonical-mutation verbs share this one body so they cannot drift."""
     from persistence.sqlite._state.errors import SessionCompressionInProgressError
@@ -901,6 +900,7 @@ def _archive_and_compact_on_conn(
     )
     from persistence.sqlite.conversation._store.prune_rewrite import held_row_mismatches
     from persistence.sqlite.conversation._store.sessions import _merge_model_config_json, _update_system_prompt_on_conn
+    display_check.validate()
     if lock_holder is not None:
         lock_row = conn.execute(_COMPRESSION_LOCK_ROW_SQL, (session_id,)).fetchone()
         if lock_row is None or lock_row["holder"] != lock_holder or float(lock_row["expires_at"]) <= time.time():
@@ -1123,7 +1123,7 @@ def _restated_uids(row) -> tuple[str, ...]:
     return (row["message_uid"],) if restated else ()
 
 
-def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
+def _fold_summary_carrier(row, key: Any, first_by_uid: dict, *, restated: Optional[tuple[str, ...]] = None) -> Any:
     """The display identity both display reads give *row*, scanning rows in ``id`` order.
 
     A compaction carrier keeps its message's ``message_uid`` but not its content (the prior tail
@@ -1132,8 +1132,8 @@ def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
     uid = row["message_uid"]
     if not uid:
         return key
-    restated = (first_by_uid[u] for u in _restated_uids(row) if u in first_by_uid)
-    if (folded := next(restated, None)) is not None:
+    restated = _restated_uids(row) if restated is None else restated
+    if (folded := next((first_by_uid[u] for u in restated if u in first_by_uid), None)) is not None:
         return folded
     if row["_compressed_summary"]:
         return first_by_uid.get(uid, key)
@@ -1230,15 +1230,15 @@ def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
         return True
     if getattr(holder, "read_only", False):
         return False
-
-    def _do(conn):
-        missing = conn.execute(_DISPLAY_INDEX_MISSING_SQL, (session_id,)).fetchone()
-        if missing is None:
+    def write(check):
+        def _do(conn):
+            if conn.execute(_DISPLAY_INDEX_MISSING_SQL, (session_id,)).fetchone() is not None:
+                check.validate()
+                reconcile_display_orders(holder, conn, session_id, check)
             return True
-        reconcile_display_orders(holder, conn, session_id)
-        return True
+        return holder._execute_write(_do)
 
-    return bool(holder._execute_write(_do))
+    return write_with_display_check(holder, session_id, write)
 
 
 def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary_flag: bool) -> dict[str, Any]:

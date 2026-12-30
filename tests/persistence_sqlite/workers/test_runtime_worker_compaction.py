@@ -6,6 +6,48 @@ from persistence.sqlite.conversation._store.sessions import create_session, get_
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 
+def test_worker_rekeys_large_legacy_archive_before_receipt_writer(worker, monkeypatch):
+    from persistence.sqlite._holder import StoreHolder
+    from persistence.sqlite.conversation._store import messages
+
+    persistence, store = worker
+    holder = persistence.holder()
+    state = {"armed": False, "writing": 0, "hashed": 0}
+    real_identity, real_write = messages._display_identity, StoreHolder._execute_write
+
+    def identity(key):
+        state["hashed"] += bool(state["armed"] and state["writing"])
+        return real_identity(key)
+
+    def write(self, fn, *args, **kwargs):
+        def inside(conn):
+            state["writing"] += 1
+            try:
+                return fn(conn)
+            finally:
+                state["writing"] -= 1
+        return real_write(self, inside, *args, **kwargs)
+
+    monkeypatch.setattr(messages, "_display_identity", identity)
+    monkeypatch.setattr(StoreHolder, "_execute_write", write)
+    for start in range(0, 2400, 100):
+        store.append_messages_batch('owned', [
+            {"role": "assistant" if i % 2 else "user", "content": f"legacy {i}",
+             "timestamp": 1727000000.0 + i}
+            for i in range(start, start + 100)])
+    summary = {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] legacy", "_compressed_summary": True}
+    store.archive_and_compact('owned', [summary], tail_count=0)
+    holder._execute_write(lambda conn: conn.execute(
+        "UPDATE messages SET display_identity=NULL, display_order=NULL WHERE session_id='owned' AND compacted=1"))
+
+    state["armed"] = True
+    store.archive_and_compact('owned', [dict(summary)], tail_count=0)
+
+    assert state["hashed"] < 10  # the inserted summary is hashed; the legacy archive is not
+    assert holder._read_one("SELECT COUNT(*) FROM messages WHERE session_id='owned' AND compacted=1 "
+                            "AND display_identity IS NULL")[0] == 0
+
+
 def test_watermarked_compaction_preserves_foreign_tail_and_rejects_stale_holder(worker):
     persistence, store = worker
     holder = persistence.holder()

@@ -222,6 +222,9 @@ def archive_on_connection(holder, conn, session_id: str, compacted_messages: lis
     # The owner's in-place compaction body, on this receipt's connection: one implementation, so
     # main's coverage/merge/timestamp/display-order fixes reach worker and mutation verbs too.
     from ..conversation._store.messages import _archive_and_compact_on_conn
+    if display_check is None:
+        from ..conversation._store.display_reconcile import DisplayCheckStale
+        raise DisplayCheckStale("compaction requires a display snapshot before entering the writer")
     return _archive_and_compact_on_conn(holder, conn, session_id, compacted_messages,
         model_config_patch=model_config_patch, watermark=watermark, lock_holder=lock_holder,
         tail_count=tail_count, carried_messages=carried_messages, covered_ids=covered_ids,
@@ -268,7 +271,7 @@ def _watermarks(payload):
             raise AuthorityRefusal('invalid_params')
 
 
-def worker_archive(holder, conn, sid, payload):
+def worker_archive(holder, conn, sid, payload, *, display_check=None):
     _fields(payload, ('messages', 'model_config_patch', 'watermark', 'lock_holder', 'tail_count'),
             optional=('carried_messages', 'covered_ids', 'unresolved_held', 'held_for_cas', 'system_prompt'))
     system_prompt = payload.get('system_prompt')
@@ -303,7 +306,8 @@ def worker_archive(holder, conn, sid, payload):
         raise AuthorityRefusal('invalid_params')
     value = archive_on_connection(holder, conn, sid, payload['messages'], model_config_patch=patch,
         watermark=payload['watermark'], lock_holder=payload['lock_holder'], tail_count=payload['tail_count'],
-        carried_messages=carried, covered_ids=covered, unresolved_held=unresolved, held_for_cas=cas, system_prompt=system_prompt)
+        carried_messages=carried, covered_ids=covered, unresolved_held=unresolved, held_for_cas=cas,
+        system_prompt=system_prompt, display_check=display_check)
     return {'value': value, 'annotations': row_annotations(payload['messages'])}
 
 

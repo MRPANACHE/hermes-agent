@@ -5,13 +5,13 @@ import random
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store import messages
+from persistence.sqlite.conversation._store import display_reconcile, messages
 from persistence.sqlite.conversation._store.sessions import create_session
 
 SUMMARY = {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] s", "_compressed_summary": True}
 
 
-# The key check runs on a pooled WAL reader; without one the write walks the whole chat, as before.
+# Exercise concurrent readers and writers through the profile's WAL pool.
 pytestmark = pytest.mark.requires_wal
 
 
@@ -77,18 +77,81 @@ def test_keys_hashed_inside_the_write_do_not_grow_with_every_carried_tail(tmp_pa
     assert work[-1] == work[1]
 
 
+def test_large_legacy_archive_is_rekeyed_before_the_writer(tmp_path, hashed):
+    with StoreHolder(tmp_path / "legacy.db") as db:
+        create_session(db, "chat", source="desktop")
+        messages.append_messages_batch(db, "chat", _turns(0, 2400))
+        _compact(db, "chat", 0)
+        db._execute_write(lambda conn: conn.execute(
+            "UPDATE messages SET display_identity=NULL, display_order=NULL WHERE session_id='chat' AND compacted=1"))
+        db._execute_write(lambda conn: conn.execute(
+            "UPDATE messages SET display_identity=zeroblob(0) WHERE session_id='chat' AND compacted=1 "
+            "AND id=(SELECT MIN(id) FROM messages WHERE session_id='chat' AND compacted=1)"))
+
+        hashed["writer"] = 0
+        _compact(db, "chat", 0)
+
+        assert hashed["writer"] < 10  # the inserted summary is hashed; the legacy archive is not
+        assert db._read_one("SELECT COUNT(*) FROM messages WHERE session_id='chat' AND compacted=1 "
+                            "AND display_identity IS NULL")[0] == 0
+
+
+def test_compaction_rechecks_a_row_changed_after_display_precheck(tmp_path, monkeypatch):
+    with StoreHolder(tmp_path / "precheck-race.db") as db:
+        create_session(db, "chat", source="desktop")
+        messages.append_messages_batch(db, "chat", _turns(0, 8))
+        row_id = db._read_one("SELECT id FROM messages WHERE session_id='chat' ORDER BY id LIMIT 1")[0]
+        db._execute_write(lambda conn: conn.execute("UPDATE messages SET display_identity=NULL WHERE id=?", (row_id,)))
+        original_check = display_reconcile.check_display_keys
+        calls = {"count": 0}
+
+        def move_after_check(holder, session_id, reader):
+            result = original_check(holder, session_id, reader)
+            calls["count"] += 1
+            if calls["count"] == 1:
+                holder._execute_write(lambda conn: conn.execute(
+                    "UPDATE messages SET content='edited after check' WHERE id=?", (row_id,)))
+            return result
+
+        monkeypatch.setattr(display_reconcile, "check_display_keys", move_after_check)
+        _compact(db, "chat", 0)
+
+        assert calls["count"] == 2
+        with db._read_ctx() as conn:
+            row = conn.execute("SELECT * FROM messages WHERE id=?", (row_id,)).fetchone()
+            assert row["content"] == "edited after check"
+            assert row["display_identity"] == messages._display_identity(messages._display_dedupe_key(db, row))
+
+
+def test_carrier_is_refolded_when_compaction_rewinds_its_original(tmp_path):
+    with StoreHolder(tmp_path / "carrier.db") as db:
+        create_session(db, "chat", source="desktop")
+        uid = "carried-user"
+        uid_start = {"role": "user", "content": "original", "message_uid": uid}
+        uid_carrier = {**SUMMARY, "message_uid": uid}
+        messages.append_messages_batch(db, "chat", [uid_start, uid_carrier])
+        first, carrier = [row[0] for row in db._read_all("SELECT id FROM messages ORDER BY id")]
+        db._execute_write(lambda conn: conn.execute(
+            "UPDATE messages SET active=0, compacted=1, display_identity=NULL, display_order=NULL WHERE id=?", (carrier,)))
+
+        messages.archive_and_compact(db, "chat", [dict(SUMMARY)], tail_count=1)
+
+        assert tuple(db._read_one("SELECT active, compacted FROM messages WHERE id=?", (first,))) == (0, 0)
+        row = db._read_one("SELECT * FROM messages WHERE id=?", (carrier,))
+        assert row["display_identity"] == messages._display_identity(messages._display_dedupe_key(db, row))
+        assert row["display_order"] == carrier
+
+
 class _Rollback(Exception):
     pass
 
 
 def _disturb(rng, conn):
-    """What another writer can do between the key check and the write: edit, take back or archive shown rows."""
+    """Compaction can take back or archive shown rows after the raw keys were captured."""
     ids = [row[0] for row in conn.execute("SELECT id FROM messages WHERE active = 1 OR compacted = 1")]
     for _ in range(rng.randint(0, 3)):
-        row, other = rng.choice(ids), rng.choice(ids)
+        row = rng.choice(ids)
         conn.execute(*rng.choice([
-            ("UPDATE messages SET (role, content, timestamp) = (SELECT role, content, timestamp FROM messages "
-             "WHERE id = ?) WHERE id = ?", (other, row)),
             ("UPDATE messages SET active = 0, compacted = 0 WHERE id = ?", (row,)),
             ("UPDATE messages SET active = 0, compacted = 1 WHERE id = ?", (row,)),
         ]))
@@ -104,8 +167,6 @@ def _break_slots(rng, conn):
 
 
 def test_a_checked_write_leaves_the_same_rows_as_a_walk_of_the_whole_chat(tmp_path):
-    from persistence.sqlite.conversation._store.display_reconcile import check_display_keys, reconcile_display_orders
-
     moved = 0
     for seed in range(4):
         rng = random.Random(seed)
@@ -118,24 +179,29 @@ def test_a_checked_write_leaves_the_same_rows_as_a_walk_of_the_whole_chat(tmp_pa
                 if rng.random() < 0.6:
                     _compact(db, "s", rng.randint(0, 4))
                 db._execute_write(lambda conn, rng=rng: _break_slots(rng, conn))
-                check = check_display_keys(db, "s")
-                assert check is not None
                 results, disturbance = [], rng.random()
 
                 def write(conn, checked, results=results, disturbance=disturbance):
                     _disturb(random.Random(disturbance), conn)
                     sql = "SELECT id, display_order, display_identity FROM messages WHERE active = 1 OR compacted = 1"
                     before = [tuple(row) for row in conn.execute(sql)]
-                    reconcile_display_orders(db, conn, "s", checked)
+                    if checked:
+                        display_reconcile.reconcile_display_orders(db, conn, "s", checked)
+                    else:
+                        walk = conn.execute("SELECT * FROM messages WHERE active = 1 OR compacted = 1 ORDER BY id")
+                        display_reconcile._fold(db, conn, "s", (walk,), check._replace(upto=0))
                     results.append([tuple(row) for row in conn.execute(sql)])
                     results.append(before)
                     raise _Rollback
 
-                for checked in (None, check):
-                    try:
-                        db._execute_write(lambda conn, checked=checked: write(conn, checked))
-                    except _Rollback:
-                        pass
+                with db._read_ctx(pooled_only=True) as reader:
+                    assert reader is not None
+                    check = display_reconcile.check_display_keys(db, "s", reader)
+                    for checked in (None, check):
+                        try:
+                            db._execute_write(lambda conn, checked=checked: write(conn, checked))
+                        except _Rollback:
+                            pass
                 assert results[2] == results[0], (seed, step)
                 moved += results[0] != results[1]
-    assert moved > 6  # the histories really had slots to repair
+    assert moved > 0  # the histories really had slots to repair

@@ -6,18 +6,19 @@ Inside the write, :func:`reconcile_display_orders` then visits only the rows who
 its own slot and shares neither its key nor its uid with another shown row folds onto nothing, and nothing folds
 onto it. The original of a carried message is not shown (its copy replaced it), so past tails cost nothing again.
 
-Between the check and the write the store itself reports what moved: the ``messages_display_identity_update`` trigger
-clears the key of a row whose keyed columns change (whichever process writes it), and a new row has a higher id.
+The reader's SQLite data version fences the precheck against intervening commits, including edits to rows
+whose display key was already NULL. Raw keys are folded only against the visibility in the write itself.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any, Iterable, NamedTuple, Optional
+from contextlib import closing
+from typing import Any, Callable, Iterable, NamedTuple, TypeVar
 
 from session_rules.turns import STEER_DISPLAY_KIND
-from persistence.sqlite.conversation._store.messages_sql import logger
+from persistence.core.errors import StoreContention
 from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders
 from persistence.sqlite.conversation._store.uid_projection import UID_INDEX, has_uid_index
 
@@ -25,106 +26,126 @@ _KEY_COLUMNS = ("id", "role", "content", "timestamp", "tool_call_id", "tool_call
                 "display_kind", "display_metadata")
 _COLUMNS = ", ".join((*_KEY_COLUMNS, "display_order", "display_identity", "message_uid", "absorbed_message_uids",
                       "_compressed_summary", "active", "compacted"))
+_RECONCILE_COLUMNS = ", ".join(("id", "display_order", "display_identity", "message_uid", "absorbed_message_uids",
+                                "_compressed_summary", "active", "compacted"))
 _VISIBLE_SQL = "(active = 1 OR compacted = 1)"
 # A removed steer row gets its identity again too (its slot is never read): one stored before the
 # steer sidecar was keyed holds the prompt's identity, which the removed-row reads compare by.
 _WALKED_SQL = f"(active = 1 OR compacted = 1 OR display_kind = '{STEER_DISPLAY_KIND}')"
 _IDENTITY_INDEX = "idx_messages_display_identity"
-_WALK_PAGE = 1000
 _CHECK_PAGE = 128
-_MAX_REKEYED = 2000  # more rows to key again than this (a chat from an older build): walk all of it, once
 _CHECK_PAGE_BYTES = 1 << 20
+_PACKED_COLUMNS = (*_KEY_COLUMNS, "display_identity", "absorbed_message_uids", "message_uid", "_compressed_summary")
 # One result row per page. SQLite gives up the GIL at every row it returns, and beside a busy thread each return can
 # wait a switch interval. ``%!.17g`` keeps every bit of the timestamp, which is part of the key. A page ends at 128
 # rows or with the row that passes 1 MiB (``octet_length`` reads a row's header, not its body).
 _BODY_BYTES_SQL = " + ".join(f"COALESCE(octet_length({column}), 0)" for column in ("content", "tool_calls", "api_content"))
 _CHECK_SQL = (
     "SELECT json_group_array(json_array(" + ", ".join(
-        "printf('%!.17g', timestamp)" if column == "timestamp" else column for column in _KEY_COLUMNS) +
-    ", hex(display_identity), absorbed_message_uids IS NOT NULL, " + _VISIBLE_SQL + ")) "
+        "printf('%!.17g', timestamp)" if column == "timestamp" else
+        f"CASE WHEN typeof({column}) = 'blob' THEN json_array(hex({column})) ELSE {column} END"
+        for column in _PACKED_COLUMNS) + ")) "
     "FROM messages WHERE id IN (SELECT row_id FROM ("
     "SELECT row_id, SUM(size) OVER (ORDER BY row_id ROWS UNBOUNDED PRECEDING) - size AS before FROM ("
     f"SELECT id AS row_id, {_BODY_BYTES_SQL} AS size FROM messages INDEXED BY idx_messages_session_id "
     f"WHERE session_id = ? AND id > ? AND {_WALKED_SQL} ORDER BY id LIMIT {_CHECK_PAGE})) "
     f"WHERE before < {_CHECK_PAGE_BYTES})")
+_PLAIN_CHECK_SQL = (f"SELECT {', '.join(_PACKED_COLUMNS)} FROM messages WHERE session_id = ? AND id > ? "
+                    f"AND {_WALKED_SQL} ORDER BY id LIMIT {_CHECK_PAGE}")
+T = TypeVar("T")
 
 
 class DisplayCheck(NamedTuple):
-    """Rows up to *upto* store the key they hash to, except *suspects* and rows without a stored key."""
+    """Raw (not carrier-folded) display data from one validated read generation."""
 
     upto: int
-    suspects: tuple[int, ...]
+    suspects: set[int]
+    identities: dict[int, tuple[bytes, tuple[str, ...]]]
+    reader: sqlite3.Connection
+    version: int
+
+    def validate(self) -> None:
+        if self.reader.execute("PRAGMA data_version").fetchone()[0] != self.version:
+            raise DisplayCheckStale("display rows may have changed after precheck")
 
 
-def check_display_keys(holder: Any, session_id: str) -> Optional[DisplayCheck]:
-    """Compare every stored key of *session_id* with its row, on a pooled reader. ``None`` (no reader, a body
-    JSON cannot carry, or a chat mostly without keys) makes the write walk the whole chat. Each page's read ends
-    before it is hashed, so a WAL checkpoint never waits on this."""
-    from persistence.sqlite.conversation._store.messages import _display_dedupe_key, _display_identity
+class DisplayCheckStale(StoreContention):
+    """The transcript changed after its display identities were checked outside the writer."""
 
-    upto, unkeyed, suspects = 0, 0, []
-    try:
-        while True:
-            with holder._read_ctx(pooled_only=True, pooled_wait=True) as conn:
-                if conn is None or (not upto and not has_uid_index(conn)):
-                    return None
-                page = conn.execute(_CHECK_SQL, (session_id, upto)).fetchone()[0]
-            rows = json.loads(page)
-            if not rows:
-                return DisplayCheck(upto, tuple(suspects))
-            for *values, stored, folds, visible in rows:
-                row = dict(zip(_KEY_COLUMNS, values))
+
+def _check_pages(conn: sqlite3.Connection, session_id: str):
+    # Older SQLite lacks octet_length; use ordinary result rows on that reader. Both forms preserve BLOBs.
+    packed = sqlite3.sqlite_version_info >= (3, 43, 0)
+    upto = 0
+    while True:
+        with closing(conn.execute(_CHECK_SQL if packed else _PLAIN_CHECK_SQL, (session_id, upto))) as cursor:
+            values = json.loads(cursor.fetchone()[0]) if packed else cursor.fetchall()
+        if not values:
+            return
+        for entry in values:
+            row = dict(zip(_PACKED_COLUMNS, entry))
+            if packed:
+                row = {key: bytes.fromhex(value[0]) if isinstance(value, list) else value for key, value in row.items()}
                 row["timestamp"] = float(row["timestamp"])
-                upto = max(upto, row["id"])
-                if folds or (stored or not visible) and stored != _display_identity(
-                        _display_dedupe_key(holder, row)).hex().upper():
-                    suspects.append(row["id"])
-                unkeyed += not stored
-            if unkeyed + len(suspects) > _MAX_REKEYED:
-                return None
-    except (sqlite3.Error, ValueError, TypeError):
-        logger.debug("display key check skipped for %s; the write walks the whole chat", session_id, exc_info=True)
-        return None
-
-
-def reconcile_display_orders(holder: Any, conn, session_id: str, check: Optional[DisplayCheck] = None) -> None:
-    """Give every row of *session_id* the slot and key of its first copy. *check*: see the module docstring."""
-    if check is not None and has_uid_index(conn):
-        pages = _rows_by_id(conn, _movable_ids(holder, conn, session_id, check))
-    else:
-        pages = _all_rows(conn, session_id)
-    _fold(holder, conn, session_id, pages)
-
-
-def _all_rows(conn, session_id: str) -> Iterable[Iterable[Any]]:
-    """Pages of rows, each streamed: a page of large bodies is never in memory at once."""
-    last_id = 0
-
-    def stream(rows):
-        nonlocal last_id
-        for row in rows:
-            last_id = row["id"]
+            upto = max(upto, row["id"])
             yield row
 
-    while True:
-        page_start = last_id
-        yield stream(conn.execute(
-            f"SELECT {_COLUMNS} FROM messages INDEXED BY idx_messages_session_id "
-            f"WHERE session_id = ? AND id > ? AND {_WALKED_SQL} ORDER BY id LIMIT {_WALK_PAGE}", (session_id, last_id)))
-        if last_id == page_start:
-            return
+
+def check_display_keys(holder: Any, session_id: str, reader: sqlite3.Connection) -> DisplayCheck:
+    """Read and hash old bodies before the write; each page releases its read transaction."""
+    from persistence.sqlite.conversation._store.messages import (
+        _display_dedupe_key, _display_identity, _restated_uids,
+    )
+
+    upto, suspects, identities = 0, set(), {}
+    version = reader.execute("PRAGMA data_version").fetchone()[0]
+    for row in _check_pages(reader, session_id):
+        row_id = row["id"]
+        upto = max(upto, row_id)
+        key, restated = _display_identity(_display_dedupe_key(holder, row)), _restated_uids(row)
+        identities[row_id] = (key, restated)
+        if key != row["display_identity"] or row["_compressed_summary"] or restated:
+            suspects.add(row_id)
+    return DisplayCheck(upto, suspects, identities, reader, version)
 
 
-def _rows_by_id(conn, ids: Iterable[int]) -> Iterable[Iterable[Any]]:
-    for chunk in _id_chunks(sorted(ids)):
-        yield conn.execute(f"SELECT {_COLUMNS} FROM messages WHERE id IN ({_placeholders(chunk)}) AND {_WALKED_SQL} "
-                           "ORDER BY id", chunk)
+def write_with_display_check(holder: Any, session_id: str, write: Callable[[DisplayCheck], T]) -> T:
+    """Retry only a rolled-back stale snapshot, never by hashing the archive inside the writer."""
+    for attempt in range(3):
+        with holder._read_ctx(pooled_only=True, pooled_wait=True) as reader:
+            # DELETE mode has no pool. The ordinary tracked read-only connection also works then;
+            # neither it nor the pooled path keeps a read transaction open across BEGIN IMMEDIATE.
+            try:
+                if reader is not None and not reader.in_transaction:
+                    return write(check_display_keys(holder, session_id, reader))
+                with closing(holder._connect_read_only(2.0)) as dedicated:
+                    return write(check_display_keys(holder, session_id, dedicated))
+            except DisplayCheckStale:
+                if attempt == 2:
+                    raise
+    raise AssertionError("unreachable display precheck retry")
+
+
+def reconcile_display_orders(holder: Any, conn, session_id: str, check: DisplayCheck) -> None:
+    """Give every row of *session_id* the slot and key of its first copy."""
+    ids = _movable_ids(holder, conn, session_id, check) if has_uid_index(conn) else (
+        row[0] for row in conn.execute(f"SELECT id FROM messages WHERE session_id = ? AND {_WALKED_SQL}", (session_id,)))
+    pages = _checked_rows_by_id(conn, ids, check)
+    _fold(holder, conn, session_id, pages, check)
+
+
+def _checked_rows_by_id(conn, ids: Iterable[int], check: DisplayCheck) -> Iterable[Iterable[Any]]:
+    old = sorted(row_id for row_id in ids if row_id <= check.upto)
+    fresh = sorted(row_id for row_id in ids if row_id > check.upto)
+    for columns, selected in ((_RECONCILE_COLUMNS, old), (_COLUMNS, fresh)):
+        for chunk in _id_chunks(selected):
+            yield conn.execute(f"SELECT {columns} FROM messages WHERE id IN ({_placeholders(chunk)}) AND {_WALKED_SQL} "
+                               "ORDER BY id", chunk)
 
 
 def _movable_ids(holder: Any, conn, session_id: str, check: DisplayCheck) -> set[int]:
     """The rows whose slot or key can change, plus every row they can fold onto."""
     from persistence.sqlite.conversation._store.identity import _uid_list
-    from persistence.sqlite.conversation._store.messages import _display_dedupe_key, _display_identity
 
     def ids(sql: str, *params: Any) -> set[int]:
         return set(json.loads(conn.execute(f"SELECT json_group_array(id) FROM ({sql})", params).fetchone()[0]))
@@ -162,23 +183,30 @@ def _movable_ids(holder: Any, conn, session_id: str, check: DisplayCheck) -> set
         uids: set[str] = set()
         slots: set[int] = set()
         keys: set[bytes] = set()
-        for rows in _rows_by_id(conn, pending):
+        for rows in _checked_rows_by_id(conn, pending, check):
             for row in rows:
                 uids.update(uid for uid in (row["message_uid"], *_uid_list(row["absorbed_message_uids"])) if uid)
                 if row["display_order"] is not None:
                     slots.add(row["display_order"])
                 if row["id"] in rekeyed:
-                    keys.add(_display_identity(_display_dedupe_key(holder, row)))
+                    identity, _ = _raw_display_key(holder, row, check)
+                    keys.add(identity)
         pending = (ids_in(UID_INDEX, "message_uid", uids) | ids_in(_IDENTITY_INDEX, "display_identity", keys)
                    | ids_in("idx_messages_session_id", "id", slots)) - movable
         movable |= pending
     return movable
 
 
-def _fold(holder: Any, conn, session_id: str, pages: Iterable[Iterable[Any]]) -> None:
-    from persistence.sqlite.conversation._store.messages import (
-        _display_dedupe_key, _display_identity, _fold_summary_carrier, _restated_uids,
-    )
+def _raw_display_key(holder: Any, row, check: DisplayCheck):
+    from persistence.sqlite.conversation._store.messages import _display_dedupe_key, _display_identity, _restated_uids
+
+    if row["id"] <= check.upto:
+        return check.identities[row["id"]]
+    return _display_identity(_display_dedupe_key(holder, row)), _restated_uids(row)
+
+
+def _fold(holder: Any, conn, session_id: str, pages: Iterable[Iterable[Any]], check: DisplayCheck) -> None:
+    from persistence.sqlite.conversation._store.messages import _fold_summary_carrier
 
     first_id: dict[bytes, int] = {}
     uid_identity: dict[str, bytes] = {}  # message_uid -> its first copy's identity (the carrier rule)
@@ -191,12 +219,12 @@ def _fold(holder: Any, conn, session_id: str, pages: Iterable[Iterable[Any]]) ->
         updates = []
         for row in rows:
             row_id = row["id"]
-            identity = _display_identity(_display_dedupe_key(holder, row))
+            identity, restated = _raw_display_key(holder, row, check)
             if not row["active"] and not row["compacted"]:
                 if identity != row["display_identity"]:
                     updates.append((row["display_order"], identity, row_id))
                 continue
-            identity = _fold_summary_carrier(row, identity, uid_identity)
+            identity = _fold_summary_carrier(row, identity, uid_identity, restated=restated)
             if not row["active"] and (row["display_order"] or 0) > row_id:
                 continue  # explicitly linked legacy display copy
             kept = row["display_order"] if row["display_identity"] == identity else None
@@ -204,7 +232,7 @@ def _fold(holder: Any, conn, session_id: str, pages: Iterable[Iterable[Any]]) ->
             # A payload hash can point at a different turn on the same clock tick. Preserve
             # legacy carriers but never assign an identified message another uid's slot.
             if uid := row["message_uid"]:
-                if order in owners and owners[order] != uid and not _restated_uids(row):
+                if order in owners and owners[order] != uid and not restated:
                     order = row_id
                 order = uid_slots.setdefault((uid, identity), order)
                 owners.setdefault(order, uid)
