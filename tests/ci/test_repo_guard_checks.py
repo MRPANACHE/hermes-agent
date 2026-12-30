@@ -58,8 +58,8 @@ class Step:
         self.summary = tmp_path / "step-summary"
 
     def run(self, repo: Path, script: str, *args: str, **env: str) -> subprocess.CompletedProcess:
-        full_env = dict(_git_env(), RUNNER_TEMP=str(self.runner_temp), GITHUB_OUTPUT=str(self.output),
-                        GITHUB_STEP_SUMMARY=str(self.summary), **env)
+        full_env = {**_git_env(), "GITHUB_BASE_REF": "", "RUNNER_TEMP": str(self.runner_temp),
+                    "GITHUB_OUTPUT": str(self.output), "GITHUB_STEP_SUMMARY": str(self.summary), **env}
         return subprocess.run([sys.executable, str(SCRIPTS / script), *args], cwd=repo, env=full_env,
                               capture_output=True, text=True, encoding="utf-8",
                               stdin=subprocess.DEVNULL, timeout=120, check=False)
@@ -169,6 +169,28 @@ def test_only_unmapped_human_emails_fail_the_contributor_check(repo, step):
     assert "python3 scripts/add_contributor.py zoe@example.net <github-username>" in failed.stdout
     [status] = step.artifact("contributor-check")
     assert status["results"][0]["detail"] == "zoe@example.net (Zoë New)"
+
+
+def test_contributor_check_uses_the_actual_pr_target_and_still_rejects_new_unknowns(repo, step):
+    base = commit(repo, {"inherited": "1"}, author=("Old", "old-unmapped@example.net"))
+    git(repo, "update-ref", "refs/remotes/origin/release/qualified", base)
+    commit(repo, {"contributors/emails/new-mapped@example.net": "alice\n"},
+           author=("New mapped", "new-mapped@example.net"))
+    passed = step.run(repo, "check_contributor_emails.py", GITHUB_BASE_REF="release/qualified")
+    assert passed.returncode == 0, passed.stdout
+    assert step.artifact("contributor-check") == []
+    commit(repo, {"new": "1"}, author=("New unknown", "new-unknown@example.net"))
+    failed = step.run(repo, "check_contributor_emails.py", GITHUB_BASE_REF="release/qualified")
+    assert failed.returncode == 1
+    assert "new-unknown@example.net" in failed.stdout
+    assert "old-unmapped@example.net" not in failed.stdout
+
+
+def test_contributor_check_refuses_an_unavailable_pr_target(repo, step):
+    commit(repo, {"new": "1"})
+    failed = step.run(repo, "check_contributor_emails.py", GITHUB_BASE_REF="release/missing")
+    assert failed.returncode != 0
+    assert "All contributor emails are mapped" not in failed.stdout
 
 
 def test_contributor_check_matches_a_mapping_whatever_case_the_commit_uses(repo, step):

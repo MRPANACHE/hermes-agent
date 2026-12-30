@@ -164,7 +164,7 @@ def test_auth_codex_imports_against_v0236_utils_files(tmp_path, monkeypatch):
     monkeypatch.setattr(
         auth_codex,
         "_refresh_expired_codex_probe_token",
-        lambda acc, ref: refresh_calls.append((acc, ref)) or {"access_token": "tok-new"},
+        lambda acc, ref, **_: refresh_calls.append((acc, ref)) or {"access_token": "tok-new"},
     )
 
     assert auth_codex._rotate_expired_codex_pool_entry(entry) is None

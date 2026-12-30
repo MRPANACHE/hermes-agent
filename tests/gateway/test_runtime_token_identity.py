@@ -113,7 +113,8 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
         }))
         root = Path(__file__).resolve().parents[2]
         token = secrets.token_urlsafe(32)
-        env = hermes_child_env(('PATH', 'LANG', 'TZ'))
+        # Preserve suite isolation when replacing the child's environment and home.
+        env = hermes_child_env(('PATH', 'LANG', 'TZ', 'HERMES_TEST_ISOLATION'))
         env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                    PYTHONPATH=str(root), PYTHONUNBUFFERED='1', HERMES_DASHBOARD_SESSION_TOKEN=token)
         if layout == 'long-temp':

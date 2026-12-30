@@ -990,30 +990,52 @@ def _git_is_trampoline(git_cmd: list) -> bool:
 
 
 def _portable_git_candidates() -> list:
-    """PortableGit candidates: legacy ``<root>/git`` trees (shared root first, then profile home), then
-    the pm store entries ``<store>/git-<version>-<target>/`` newest first, each under every MSYS2 prefix.
+    """PortableGit candidates: retained shared/profile layouts, then current PM facts.
 
-    Pre-pm trees lived under the SHARED root (``<root>/git/...``), not the profile-scoped HERMES_HOME
-    (``<root>/profiles/<name>``), so a profile-scoped ``hermes update`` must look there (monerostar
-    review, #87876). install.ps1 (``Get-PinnedGit``) and pm stage the managed tree in the store.
+    PM records the exact installed entry even when a bundle or CI uses a different
+    store. Preserve the existing search order for older installations.
     """
     from hermes_constants import get_default_hermes_root, get_hermes_home
-    trees = []
+    candidates = []
     with suppress(Exception):
-        trees += [root / "git" for root in (get_default_hermes_root(), Path(get_hermes_home()))]
+        candidates += [
+            root / "git" / prefix / "libexec" / "git-core" / "git.exe"
+            for root in (get_default_hermes_root(), Path(get_hermes_home()))
+            for prefix in ("ucrt64", "clangarm64", "mingw64")
+        ]
     with suppress(Exception):  # install.ps1 and pm stage it at <store>/git-<version>-<target>/
         import re
         from pm.paths import store_root
-        trees += sorted(
-            store_root().glob("git-*-win32-*"),
-            key=lambda entry: [int(n) for n in re.findall(r"\d+", entry.name)],  # 2.56.10 before 2.56.9
-            reverse=True,
-        )
-    return [
-        tree / prefix / "libexec" / "git-core" / "git.exe"
-        for tree in trees
-        for prefix in ("ucrt64", "clangarm64", "mingw64")
-    ]
+        candidates += [
+            tree / prefix / "libexec" / "git-core" / "git.exe"
+            for tree in sorted(
+                store_root().glob("git-*-win32-*"),
+                key=lambda entry: [int(n) for n in re.findall(r"\d+", entry.name)],
+                reverse=True,
+            )
+            for prefix in ("ucrt64", "clangarm64", "mingw64")
+        ]
+    # PM owns the current PortableGit location, including CI and bundle stores.
+    from pm import paths as pm_paths
+    from pm.lock import Facts
+    from hermes_platform.resolver.core import locate_command
+
+    roots = []
+    with suppress(Exception):
+        fact = Facts(pm_paths.facts_path()).get("git")
+        if fact is not None and "entry" in fact:
+            roots.append(pm_paths.store_root() / fact["entry"])
+    # Isolated children intentionally lack the parent's PM store binding, but
+    # retain its tool PATH. Resolve that command passively without provisioning.
+    with suppress(Exception):
+        command = locate_command("git").command
+        if command:
+            roots.append(Path(command[0]).parent.parent)
+    for root in dict.fromkeys(roots):
+        candidates += [root / arch / location / "git.exe"
+                       for arch in ("clangarm64", "mingw64", "mingw32")
+                       for location in ("libexec/git-core", "bin")]
+    return candidates
 
 
 def _locate_real_git() -> Optional[Path]:
@@ -1025,11 +1047,20 @@ def _locate_real_git() -> Optional[Path]:
     re-exec git-core, while the real binary at ``mingw64\\libexec\\git-core\\git.exe`` (≈4.4MB) works when
     invoked directly (#87876).
     """
-    candidates = [
-        Path(base) / "Git" / arch / "libexec" / "git-core" / "git.exe"
-        for base in (r"C:\Program Files", r"C:\Program Files (x86)")
-        for arch in ("clangarm64", "ucrt64", "mingw64", "mingw32")
-    ] + _portable_git_candidates()
+    from hermes_platform.resolver import locate_command
+
+    located = locate_command("git").command
+    roots = [Path(base) / "Git" for base in (r"C:\Program Files", r"C:\Program Files (x86)")]
+    if located:
+        # Managed/custom Git installs need not live under Program Files. Resolve
+        # the launcher, then inspect its installation ancestors, never another PATH shim.
+        roots.extend(list(Path(located[0]).resolve().parents)[:3])
+    portable = _portable_git_candidates()
+    roots.extend(candidate.parents[3] for candidate in portable)
+    # Git-for-Windows changes runtime prefixes (mingw64, clangarm64, ucrt64).
+    # Discover the installed layout rather than adding architecture aliases.
+    candidates = [candidate for root in roots for pattern in ("*/libexec/git-core/git.exe", "*/bin/git.exe")
+                  for candidate in sorted(root.glob(pattern))] + portable
     return next((c for c in candidates if c.exists() and _probe_fork_bomb([str(c)]) is False), None)
 
 

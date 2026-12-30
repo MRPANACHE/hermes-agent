@@ -265,9 +265,9 @@ def test_ensuring_a_served_secondary_returns_the_named_refusal_and_starts_nothin
     assert time.monotonic() - began < 2
 
 
-def test_a_generic_multiplexer_refusal_never_reads_the_profile_configs(served_secondary):
-    """A plain PermissionError (POSIX too, where no pipe proves anything) is "not served" before any
-    config is read, so an unparseable default ``config.yaml`` still leaves the secondary ``absent``."""
+def test_a_generic_multiplexer_refusal_never_reads_the_default_config(served_secondary):
+    """A plain PermissionError (POSIX too, where no pipe proves anything) is "not served" without
+    reading the default config, so an unparseable default ``config.yaml`` still leaves the secondary ``absent``."""
     from hermes_cli import gateway_runtime as runtime
     home, _starts = served_secondary(lambda: (_ for _ in ()).throw(PermissionError("no token")))
     (home.parent.parent / "config.yaml").write_text("gateway: [unclosed\n  multiplex_profiles: {\n",

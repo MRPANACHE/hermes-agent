@@ -42,10 +42,11 @@ def _install_root() -> Path:
 
 def _identify(home: Path, timeout: float) -> tuple[Path, dict] | None:
     """``(control_home, identify payload)`` of the process answering for *home*: its own socket, or
-    the default multiplexer's for a served named profile (the same order discovery uses)."""
+    the default multiplexer's for a served named profile (the same order discovery uses; a standalone
+    profile never falls back to it)."""
     from hermes_cli.gateway_runtime_discovery import query_identify
-    from hermes_cli.gateway_runtime_multiplex import multiplexer_root_for
-    for control in (home, multiplexer_root_for(home)):
+    from hermes_cli.gateway_runtime_multiplex import consultable_multiplexer_root
+    for control in (home, consultable_multiplexer_root(home)):
         if control is None:
             continue
         try:
@@ -65,6 +66,19 @@ def _same(a: Any, b: Path) -> bool:
 def _within_install(home: Path, root: Path) -> bool:
     home = home.resolve()
     return home == root or (home.parent == root / "profiles")
+
+
+def _serves(payload: dict, home: Path) -> bool:
+    """Does this default gateway itself list *home*? Older ones record profile names, newer ones
+    entries with a ``home``."""
+    from hermes_cli.profiles import normalize_profile_name
+    served = payload.get("served_profiles")
+    if not isinstance(served, list):
+        return False
+    name = normalize_profile_name(home.name)
+    return any(_same(entry.get("home"), home) if isinstance(entry, dict)
+               else isinstance(entry, str) and entry.strip() and normalize_profile_name(entry) == name
+               for entry in served)
 
 
 def _verified_owner(control: Path, payload: dict) -> tuple[int, Any] | str:
@@ -153,6 +167,10 @@ def replace_incompatible_owner(home: Path, *, deadline: float) -> str | None:
     verdict = _verified_owner(control, payload)
     if isinstance(verdict, str):
         return verdict
+    if control != home and not _serves(payload, home):
+        # Also covers a profile whose own config cannot be read: other profiles live on this gateway,
+        # so only its own record that it serves *home* makes it ours to stop.
+        return "owner_unverified"
     pid, start_time = verdict
     _write_planned_stop(control, pid, start_time)
     graceful = min(_GRACEFUL_STOP_SECONDS, max(deadline - time.monotonic() - _FORCED_STOP_SECONDS, 1.0))

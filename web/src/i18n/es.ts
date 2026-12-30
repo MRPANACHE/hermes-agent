@@ -739,6 +739,7 @@ export const es: Translations = {
       "¿Archivar el tablero '{name}'? Se moverá a boards/_archived/ para que puedas recuperarlo más tarde. Las tareas de este tablero ya no aparecerán en ninguna parte de la UI.",
     archiveBoardTitle: "Archivar este tablero",
     boardSwitcherHint: "Los tableros te permiten separar flujos de trabajo no relacionados",
+    boardUnreadable: "ilegible",
     taskCreatedWarning: "Tarea creada, pero: ",
     moveFailed: "Error al mover: ",
     bulkFailed: "Lote: ",

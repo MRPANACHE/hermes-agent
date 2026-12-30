@@ -23,7 +23,8 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
-import { join, relative } from 'node:path'
+import { join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const IS_CI = Boolean(process.env.GITHUB_ACTIONS)
@@ -142,6 +143,19 @@ function discoverUnits() {
   return units
 }
 
+// De UI is één check maar duurder dan de overige negen samen op kleine runners.
+// Native Vitest verdeelt zijn tests; de overige ontdekte checks blijven exact één keer.
+export function partitionUnits(units, partition) {
+  if (!partition) return units
+  const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(partition)
+  if (!match || Number(match[1]) > Number(match[2])) throw new Error('Invalid check partition')
+  const [, index, count] = match.map(Number)
+  const expanded = units.flatMap(unit => unit.pkg === 'apps/desktop' && unit.script === 'check:test:ui'
+    ? Array.from({ length: count }, (_, i) => ({ ...unit, args: [`--shard=${i + 1}/${count}`, '--maxWorkers=2'] }))
+    : [unit])
+  return expanded.filter((_, i) => i % count === index - 1)
+}
+
 /** @param {{pkg: string, script: string, args: string[]}} unit */
 function runUnit(unit) {
   return new Promise((resolve) => {
@@ -244,4 +258,4 @@ async function main() {
   console.log(`\nall ${results.length} checks passed`)
 }
 
-await main()
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main()

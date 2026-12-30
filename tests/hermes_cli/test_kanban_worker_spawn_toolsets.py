@@ -138,8 +138,15 @@ def test_default_spawn_hands_the_assignee_owner_only_its_own_values(monkeypatch,
     monkeypatch.setenv("SERVICE_INJECTED_SETTING", "dispatcher-setting")
     monkeypatch.setenv("XDG_SERVICE_TOKEN", "dispatcher-xdg-secret")  # XDG_ is not a safe namespace
     # An allowlisted name the dispatcher's own .env defines is that profile's, not the host's.
-    root.joinpath(".env").write_text("HTTPS_PROXY=http://user:pw@dispatcher-proxy:3128\n", encoding="utf-8")
+    root.joinpath(".env").write_text(
+        "HTTPS_PROXY=http://user:pw@dispatcher-proxy:3128\n"
+        "HERMES_MODEL=dispatcher-model\n"
+        "LAUNCH_PROFILE_TOKEN=dispatcher-token\n",
+        encoding="utf-8",
+    )
     monkeypatch.setenv("HTTPS_PROXY", "http://user:pw@dispatcher-proxy:3128")
+    monkeypatch.setenv("HERMES_MODEL", "dispatcher-model")
+    monkeypatch.setenv("LAUNCH_PROFILE_TOKEN", "dispatcher-token")
     # Host policy the cold-started gateway must share with the rest of the host.
     host = {"HERMES_GATEWAY_LOCK_DIR": str(tmp_path / "locks"), "XDG_STATE_HOME": str(tmp_path / "state"),
             "HERMES_DISABLE_LAZY_INSTALLS": "1", "HTTP_PROXY": "http://host-proxy:3128",
@@ -178,7 +185,8 @@ def test_default_spawn_hands_the_assignee_owner_only_its_own_values(monkeypatch,
     assert owner_env.get("MY_PASSTHROUGH_VAR") == "elias-value"
     assert owner_env["HERMES_HOME"] == str(profile)
     # A value only the dispatcher has never reaches the assignee: an overlay cannot remove it.
-    for name in ("DISPATCHER_ONLY_TOKEN", "SERVICE_INJECTED_SETTING", "XDG_SERVICE_TOKEN", "HTTPS_PROXY"):
+    for name in ("DISPATCHER_ONLY_TOKEN", "SERVICE_INJECTED_SETTING", "XDG_SERVICE_TOKEN",
+                 "HTTPS_PROXY", "HERMES_MODEL", "LAUNCH_PROFILE_TOKEN"):
         assert name not in captured["env"] and name not in owner_env, name
     for name, value in host.items():
         assert owner_env.get(name) == value, name

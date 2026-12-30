@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import time
+from typing import Any
 from urllib.parse import urlsplit
 
 # The owner's protocol name; session_contract is dependency-free (no config/plugins load).
@@ -369,7 +370,8 @@ def outside_restart_wait():
 
 
 @asynccontextmanager
-async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_FRAME_BYTES, sessions_only=None):
+async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_FRAME_BYTES, wait_for_drain=False,
+                          sessions_only=None):
     """Attach to this home's owner. ``endpoint``: an already-discovered ready owner to dial as-is
     (maintenance that must never start a gateway); default ensures one, starting it if needed.
     ``sessions_only``: a gateway this call has to start serves sessions only (no messaging platform,
@@ -407,8 +409,11 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         # cron/kanban work or admission), and the next client starts a fresh one.
         if sessions_only is None:
             sessions_only = os.environ.get("HERMES_SINGLE_QUERY_SESSION") == "1"
+        # Scheduled work retains its original fire/heartbeat while the existing ensure loop
+        # awaits maintenance. No RPC has been submitted and no execution is retried.
+        options: dict[str, Any] = {'wait_for_drain': True, 'timeout': 300.0} if wait_for_drain else {}
         result = refused or await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True,
-                                                    sessions_only=sessions_only)
+                                                    sessions_only=sessions_only, **options)
         if not attachable(result) or (_REFUSE_RESTART_WAIT.get() and result.state != "ready"):
             detail = getattr(result, "detail", None)
             if result.reason_code == "runtime_exited" and detail:

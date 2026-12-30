@@ -151,6 +151,12 @@ def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str
             lines.append(_ctx_cap(run.summary, task_id, capped))
         if run.error and run.error.strip():
             lines.append(f"_error_: {_ctx_cap(run.error, task_id, capped)}")
+        checkpoint = (run.metadata or {}).get("goal_budget")
+        if checkpoint:
+            lines.append("Retained goal-loop response:")
+            lines.append(_ctx_cap(checkpoint.get("last_response", ""), task_id, capped, _CTX_MAX_BODY_BYTES))
+            lines.append(f"Goal turns in this attempt: {checkpoint['turns_used']}; "
+                         f"continuation chain starts at run {checkpoint['chain_start_run']}.")
         meta_line = _ctx_metadata_line(run.metadata, task_id, capped)
         if meta_line:
             lines.append(meta_line)

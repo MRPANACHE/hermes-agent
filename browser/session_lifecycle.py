@@ -603,6 +603,14 @@ def _cleanup_in_owner_scope(cache_key: str) -> None:
         cleanup_single_session(cache_key)
 
 
+def reap_browsers_for_switch() -> None:
+    """``/browser connect|disconnect``: unlike an exit, a switch also stops the daemons a still running
+    sibling process of this install started."""
+    from tools.browser_use_cli import stop_harness_daemons
+    _best_effort("Browser Use harness daemon stop", stop_harness_daemons)
+    cleanup_all_browsers()
+
+
 def cleanup_all_browsers() -> None:
     """Close every session (gateway shutdown), stop every browser this process launched, reset caches. Each
     session is closed under its owning profile, as the janitor does: a cloud session belongs to that profile's
@@ -619,8 +627,8 @@ def cleanup_all_browsers() -> None:
     _best_effort("CDP supervisor stop", _stop_supervisors)
 
     def _stop_harness():
-        from tools.browser_use_cli import stop_harness_daemons
-        stop_harness_daemons()
+        from tools.browser_use_cli import release_harness_daemons
+        release_harness_daemons()  # never another live process's daemon
     _best_effort("Browser Use harness daemon stop", _stop_harness)
 
     def _stop_launched():

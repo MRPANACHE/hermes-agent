@@ -138,7 +138,11 @@ def _load_auth_store_maybe_locked(lock: bool) -> dict[str, Any]:
     """Load the auth store, taking the cross-process lock unless the caller already holds it."""
     from hermes_cli.auth import _auth_store_lock, _load_auth_store
     if lock:
-        with _auth_store_lock():
+        # Readers must wait for the same single-use-token transaction as refresh writers.
+        refresh_timeout_seconds = env_float("HERMES_CODEX_REFRESH_TIMEOUT_SECONDS", 20)
+        with _auth_store_lock(
+            timeout_seconds=max(float(AUTH_LOCK_TIMEOUT_SECONDS), refresh_timeout_seconds + 5.0)
+        ):
             return _load_auth_store()
     return _load_auth_store()
 
@@ -829,18 +833,26 @@ class _ProbeAuth(Enum):
 
 _ProbeOutcome = bool | _ProbeAuth | None
 _codex_quota_probe_cache: dict[str, tuple[float, _ProbeOutcome]] = {}
+# Usage windows behind a cached verdict, for pool ranking. Each row names the verdict tuple it belongs to,
+# so any newer verdict in the cache invalidates it.
+_codex_quota_windows: dict[str, tuple[tuple[float, _ProbeOutcome], dict[str, Optional[float]]]] = {}
 _codex_quota_probe_lock = threading.Lock()
 
 
-def _codex_quota_probe_cache_key(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+def _codex_quota_probe_cache_key(token: str, base_url: Optional[str] = None) -> str:
+    usage_url = _codex_usage_probe_url(base_url)
+    return hashlib.sha256(f"{usage_url}\0{token}".encode()).hexdigest()[:16]
 
 
-def _mark_adopted_codex_retry(token: str) -> None:
+def _codex_exhausted_windows() -> dict[str, Optional[float]]:
+    return {"primary_used_percent": 100.0, "secondary_used_percent": 100.0, "worst_used_percent": 100.0}
+
+
+def _mark_adopted_codex_retry(token: str, *, base_url: Optional[str] = None) -> None:
     """A replacement from another process is already the retry, not a new refresh budget."""
     if not token:
         return
-    key = _codex_quota_probe_cache_key(token)
+    key = _codex_quota_probe_cache_key(token, base_url)
     with _codex_quota_probe_lock:
         cached = _codex_quota_probe_cache.get(key)
         now = time.monotonic()
@@ -864,18 +876,18 @@ def _codex_usage_probe_url(base_url: Optional[str]) -> str:
 
 
 def _record_codex_quota_exhausted(entry: Any) -> None:
-    """Pin a pool entry's cached probe verdict to "not restored" after a live quota 429 (#134327).
-
-    The 429 is first-hand and newer than any cached probe: a "restored" verdict cached minutes before the
-    account hit its cap (or a probe still in flight) would otherwise lift the fresh bench on the next selection.
-    """
+    """Pin a live quota 429 over a cached or in-flight restored verdict (#134327)."""
     from hermes_cli.auth import _codex_quota_probe_cache
     token = _stripped(getattr(entry, "access_token", None))
-    if token and _is_codex_rate_limit_shaped(
+    if not token or not _is_codex_rate_limit_shaped(
             getattr(entry, "last_error_code", None), getattr(entry, "last_error_reason", None),
-            getattr(entry, "last_error_message", None)):
-        with _codex_quota_probe_lock:
-            _codex_quota_probe_cache[_codex_quota_probe_cache_key(token)] = (time.monotonic(), False)
+            getattr(entry, "last_error_message", None), getattr(entry, "failure_reason", None)):
+        return
+    base_url = _codex_pool_route_base_url(getattr(entry, "base_url", None))
+    key = _codex_quota_probe_cache_key(token, base_url)
+    with _codex_quota_probe_lock:
+        verdict = _codex_quota_probe_cache[key] = (time.monotonic(), False)
+        _codex_quota_windows[key] = (verdict, _codex_exhausted_windows())
 
 
 def _probe_codex_quota_restored(
@@ -883,8 +895,8 @@ def _probe_codex_quota_restored(
     min_interval_seconds: float = CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS) -> _ProbeOutcome:
     """Only True releases a hold. False means limited, None unknown, _ProbeAuth a sign-in decision.
 
-    Probes are throttled per access token (module-local cache) so the hot selection path can fire
-    this freely.
+    Probe results are cached per access token and endpoint. Additional model-scoped limits
+    count against the worst window.
     """
     from hermes_cli.auth import _codex_quota_probe_cache, _nonempty_str
     token = _stripped(access_token)
@@ -892,7 +904,7 @@ def _probe_codex_quota_restored(
     # network calls for corrupt/placeholder entries (and keeps hermetic test fixtures offline).
     if not token or not _decode_jwt_claims(token):
         return None
-    cache_key = _codex_quota_probe_cache_key(token)
+    cache_key = _codex_quota_probe_cache_key(token, base_url)
     now = time.monotonic()
     with _codex_quota_probe_lock:
         cached = _codex_quota_probe_cache.get(cache_key)
@@ -905,6 +917,7 @@ def _probe_codex_quota_restored(
         reservation = (now, None)
         _codex_quota_probe_cache[cache_key] = reservation
     result: _ProbeOutcome = None
+    windows: Optional[dict[str, Optional[float]]] = None
     try:
         # Account/residency headers from the JWT (required for some account shapes).
         from agent.codex_headers import codex_account_headers
@@ -917,22 +930,30 @@ def _probe_codex_quota_restored(
             payload = response.json() or {}
             # A model-scoped allowance (``additional_rate_limits``) at 100% still 429s that
             # model, so it counts against "restored" like the account-wide windows (#97315).
-            windows = [payload.get("rate_limit") or {}] + [
+            rate_limits = [payload.get("rate_limit") or {}] + [
                 extra.get("rate_limit") or {}
                 for extra in (payload.get("additional_rate_limits") or [])
                 if isinstance(extra, dict)]
             worst_used: Optional[float] = None
-            for rate_limit in windows:
+            for rate_limit in rate_limits:
                 for key in ("primary_window", "secondary_window"):
                     used = (rate_limit.get(key) or {}).get("used_percent")
                     if isinstance(used, (int, float)):
                         worst_used = max(worst_used or 0.0, float(used))
             if worst_used is not None:
+                account_limit = payload.get("rate_limit") or {}
+                primary = (account_limit.get("primary_window") or {}).get("used_percent")
+                secondary = (account_limit.get("secondary_window") or {}).get("used_percent")
+                windows = {
+                    "primary_used_percent": float(primary) if isinstance(primary, (int, float)) else None,
+                    "secondary_used_percent": float(secondary) if isinstance(secondary, (int, float)) else None,
+                    "worst_used_percent": worst_used,
+                }
                 result = worst_used < 100.0
         elif response.status_code == 401:
             result = _ProbeAuth.DENIED if retry else _ProbeAuth.REJECTED
         elif response.status_code == 429:
-            result = False
+            result, windows = False, _codex_exhausted_windows()
     except Exception:
         logger.debug("Codex quota probe failed", exc_info=True)
         result = None
@@ -941,12 +962,31 @@ def _probe_codex_quota_restored(
         if current is not reservation:  # a live 429 replaced the slot while this probe was in flight
             result = current[1] if current is not None else None
         else:
-            _codex_quota_probe_cache[cache_key] = (now, result)
+            verdict = _codex_quota_probe_cache[cache_key] = (now, result)
+            if windows is not None:
+                _codex_quota_windows[cache_key] = (verdict, windows)
     return result
 
 
+def _probe_codex_quota_snapshot(
+    access_token: Any, *, base_url: Optional[str] = None,
+    min_interval_seconds: float = CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS) -> Optional[dict[str, Optional[float]]]:
+    """Codex usage windows behind the probe's verdict; None when unknown or a sign-in decision."""
+    verdict = _probe_codex_quota_restored(
+        access_token, base_url=base_url, min_interval_seconds=min_interval_seconds)
+    if not isinstance(verdict, bool):
+        return None
+    key = _codex_quota_probe_cache_key(_stripped(access_token), base_url)
+    with _codex_quota_probe_lock:
+        cached = _codex_quota_probe_cache.get(key)
+        held = _codex_quota_windows.get(key)
+    if cached is not None and held is not None and held[0] is cached:
+        return dict(held[1])
+    return None if verdict else _codex_exhausted_windows()
+
+
 def _refresh_expired_codex_probe_token(
-    access_token: Any, refresh_token: Any, *,
+    access_token: Any, refresh_token: Any, *, base_url: Optional[str] = None,
     min_interval_seconds: float = CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS) -> Optional[dict[str, Any]]:
     """Refresh an expired or rejected access token so the quota probe can get a real answer.
 
@@ -964,11 +1004,13 @@ def _refresh_expired_codex_probe_token(
     until the interval has elapsed.
     """
     from hermes_cli.auth import _codex_quota_probe_cache
-    if not _codex_probe_refresh_due(access_token, refresh_token, min_interval_seconds=min_interval_seconds):
+    if not _codex_probe_refresh_due(
+            access_token, refresh_token, base_url=base_url,
+            min_interval_seconds=min_interval_seconds):
         return None
     token, refresh = _stripped(access_token), _stripped(refresh_token)
     now = time.monotonic()
-    key = _codex_quota_probe_cache_key(token)
+    key = _codex_quota_probe_cache_key(token, base_url)
     with _codex_quota_probe_lock:
         before = _codex_quota_probe_cache.get(key)
     rejected = before is not None and before[1] is _ProbeAuth.REJECTED
@@ -988,7 +1030,7 @@ def _refresh_expired_codex_probe_token(
                 _codex_quota_probe_cache[key] = (now, failure)
         return None
     with _codex_quota_probe_lock:
-        new_key = _codex_quota_probe_cache_key(fresh["access_token"])
+        new_key = _codex_quota_probe_cache_key(fresh["access_token"], base_url)
         # Don't replace a newer 429 recorded while the refresh POST was in flight.
         latest = _codex_quota_probe_cache.get(key)
         if latest is not before and latest and latest[1] is False:
@@ -999,7 +1041,7 @@ def _refresh_expired_codex_probe_token(
 
 
 def _codex_probe_refresh_due(
-    access_token: Any, refresh_token: Any, *,
+    access_token: Any, refresh_token: Any, *, base_url: Optional[str] = None,
     min_interval_seconds: float = CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS) -> bool:
     """Whether ``_refresh_expired_codex_probe_token`` would POST: an expired or rejected token with a grant."""
     from hermes_cli.auth import _codex_quota_probe_cache
@@ -1007,7 +1049,7 @@ def _codex_probe_refresh_due(
     if not token or not _stripped(refresh_token):
         return False
     with _codex_quota_probe_lock:
-        cached = _codex_quota_probe_cache.get(_codex_quota_probe_cache_key(token))
+        cached = _codex_quota_probe_cache.get(_codex_quota_probe_cache_key(token, base_url))
     if cached is not None and time.monotonic() - cached[0] < min_interval_seconds:
         return cached[1] is _ProbeAuth.REJECTED
     return _codex_access_token_is_expiring(token, 0)
@@ -1032,7 +1074,8 @@ def _rotate_expired_codex_pool_entry(entry: dict[str, Any]) -> Optional[str]:
     adopted, never re-POSTed. None = nothing to refresh, or the refresh failed."""
     from hermes_cli.auth import _auth_file_path, _auth_store_lock, _load_auth_store, _save_auth_store
     grant = (_stripped(entry.get("access_token")), _stripped(entry.get("refresh_token")))
-    if not _codex_probe_refresh_due(*grant):
+    base_url = _codex_pool_route_base_url(entry.get("base_url"))
+    if not _codex_probe_refresh_due(*grant, base_url=base_url):
         return None
     lock_timeout = max(float(AUTH_LOCK_TIMEOUT_SECONDS), 25.0)  # outlive a peer's 20 s POST
     fresh: Optional[dict[str, Any]] = None
@@ -1048,10 +1091,10 @@ def _rotate_expired_codex_pool_entry(entry: dict[str, Any]) -> Optional[str]:
                 disk_grant = (_stripped(disk_entry.get("access_token")),
                               _stripped(disk_entry.get("refresh_token")))
                 if disk_grant != grant:
-                    _mark_adopted_codex_retry(disk_grant[0])
+                    _mark_adopted_codex_retry(disk_grant[0], base_url=base_url)
                     return disk_grant[0] or None  # a peer rotated it: newer than ours, and spent
                 probe_atomic_write(target or _auth_file_path(), 4096)  # never spend a token it can't save
-                fresh = _refresh_expired_codex_probe_token(*grant)
+                fresh = _refresh_expired_codex_probe_token(*grant, base_url=base_url)
                 if fresh:
                     disk_entry.update(fresh)
                     _save_auth_store(auth_store, target_path=target)
@@ -1086,7 +1129,8 @@ def _probe_codex_pool_entry_quota_restored(entry: dict[str, Any]) -> Optional[bo
 def _check_codex_mirrored_probe(token: str) -> None:
     from hermes_cli.auth import _codex_quota_probe_cache
     with _codex_quota_probe_lock:
-        cached = _codex_quota_probe_cache.get(_codex_quota_probe_cache_key(token))
+        cached = _codex_quota_probe_cache.get(
+            _codex_quota_probe_cache_key(token, _codex_pool_route_base_url()))
     if not cached or time.monotonic() - cached[0] >= CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS:
         return
     if cached[1] is not False and not isinstance(cached[1], _ProbeAuth):

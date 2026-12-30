@@ -856,7 +856,7 @@ Multi-agent, multi-project collaboration board. Each install can host many board
 | `boards list` / `boards ls` | List all boards with task counts. `--json`, `--all` (include archived). |
 | `boards create <slug>` | Create a new board. Flags: `--name`, `--description`, `--icon`, `--color`, `--switch` (make active). Slug is kebab-case, auto-downcased. |
 | `boards switch <slug>` / `boards use` | Persist `<slug>` as the active board (writes `~/.hermes/kanban/current`). |
-| `boards show` / `boards current` | Print the currently-active board's name, DB path, and task counts. |
+| `boards show` / `boards current` | Print the currently-active board's name, DB path, and task counts. `--json`. |
 | `boards rename <slug> "<name>"` | Change a board's display name. Slug is immutable. |
 | `boards set-default-workdir` | Set the default workspace path for tasks on a board. |
 | `boards export [<slug>]` | Export a board to a portable `.tar.gz` (default `./<slug>.tar.gz`; `-o` sets the path). `--no-attachments` skips attachment files; `--include-logs` adds per-task worker logs. |

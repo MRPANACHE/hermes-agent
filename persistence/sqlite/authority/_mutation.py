@@ -66,12 +66,7 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
     # projects.db open per row of a payload only the body size bounds.
     if operation == 'import' and profile_dir is not None and len(payload['sessions']) <= _IMPORT_MAX_SESSIONS:
         memberships = _import_memberships(payload['sessions'], profile_dir)
-    display_check = None
-    if operation == 'compress' and isinstance(prepared, dict) and 'snapshot' in prepared:
-        from ..conversation._store.display_reconcile import check_display_keys
-        display_check = check_display_keys(holder, prepared['snapshot']['target'])
-
-    def write(conn):
+    def write(conn, display_check=None):
         _epoch(conn, epoch)
         replay = replay_mutation_receipt(conn, key, digest)
         if replay is not None:
@@ -117,7 +112,11 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (key, _sqlite_text(_json({'digest': digest, 'result': result}))))
         return result, gone, False
-    return holder._execute_write(write)
+    if operation != 'compress' or not isinstance(prepared, dict) or 'snapshot' not in prepared:
+        return holder._execute_write(write)
+    from ..conversation._store.display_reconcile import write_with_display_check
+    target = prepared['snapshot']['target']
+    return write_with_display_check(holder, target, lambda check: holder._execute_write(partial(write, display_check=check)))
 
 
 def apply_action(holder, conn, session_id, operation, payload, *, prepared=None, media_root=None, owner=None,

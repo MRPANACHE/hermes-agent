@@ -24,6 +24,19 @@ def multiplexer_root_for(home: Path) -> Path | None:
     return root if root != home else None
 
 
+def consultable_multiplexer_root(home: Path) -> Path | None:
+    """The root whose control socket may answer for *home*: None for a ``gateway.standalone: true``
+    secondary, which the default gateway never serves. While such a profile's own gateway restarts,
+    the default gateway is somebody else's process: judging it "too old" for this home made a client
+    stop the shared gateway of every other profile. Reads only the profile's own config, so a broken
+    default ``config.yaml`` changes nothing here."""
+    root = multiplexer_root_for(home)
+    if root is None:
+        return None
+    from hermes_cli.profiles import profile_is_standalone
+    return None if profile_is_standalone(home) else root
+
+
 def implied_host_root(home: Path) -> Path | None:
     """The root whose gateway must serve named profile *home* when nothing records a verdict.
 

@@ -65,3 +65,15 @@ def worker_client_env(env: Mapping[str, str], assignee_home: str | Path) -> dict
     # credential is not part of it: the assignee resolves its own and fails closed without it.
     names = _HOST_NAMES | {name.upper() for name in deployment_env_names()}
     return {k: v for k, v in host.items() if k.upper() in names or k.upper().startswith(_HOST_PREFIXES)}
+
+
+def scrub_worker_context(env: dict[str, str], *, direct_command: bool) -> None:
+    """Remove detached conversation state and stale direct-command Kanban state in place."""
+    from gateway.session_context import _VAR_MAP
+
+    for key in _VAR_MAP:
+        env.pop(key, None)
+    if direct_command:
+        for key in list(env):
+            if key.startswith("HERMES_KANBAN_"):
+                env.pop(key, None)

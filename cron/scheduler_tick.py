@@ -107,6 +107,12 @@ def _tick_admitted(
     executed (0 if another tick holds the lock)."""
     from cron import scheduler as _sched
 
+    # The durable marker precedes the gateway poller's _draining transition.
+    # Do not advance schedules or acquire ownership in that admission gap.
+    from gateway.drain_control import drain_requested
+    if drain_requested():
+        return 0
+
     # Stale-code yield gate — BEFORE the lock race. A process whose checkout was updated under it
     # serves mixed sys.modules (jobs die on ImportErrors); if a fresher gateway holds the runtime
     # lock, ITS ticker dispatches. With no fresh holder (desktop-standalone) the tick proceeds.
@@ -137,6 +143,7 @@ def _tick_admitted(
         except Exception as _wt_exc:
             _sched.logger.debug("Worktree maintenance dispatch failed: %s", _wt_exc)
 
+        recovered = _sched._run_admitted_scheduled_recoveries(adapters=adapters, loop=loop, verbose=verbose)
         due_jobs = _sched.get_due_jobs()
         _sched._sweep_stale_inflight_for_tick(due_jobs)
         if headless:
@@ -154,13 +161,13 @@ def _tick_admitted(
                 _sched.logger.info("%s - No jobs due", _sched._hermes_now().strftime('%H:%M:%S'))
             store_health.recheck_idle()
             _sched._sweep_mcp_orphans()
-            return 0
+            return recovered
 
         if store_health.dispatch_blocked(due_jobs):
             # Known-unwritable store, re-probed at most once a minute: every advance/claim would
             # fail, so skip them (the skip is recorded) and keep the tick's housekeeping alive.
             _sched._sweep_mcp_orphans()
-            return 0
+            return recovered
 
         if verbose:
             _sched.logger.info("%s - %s job(s) due", _sched._hermes_now().strftime('%H:%M:%S'), len(due_jobs))
@@ -171,7 +178,7 @@ def _tick_admitted(
         due_jobs = _advance_or_drop_recurring(_sched, due_jobs)
         if not due_jobs:
             _sched._sweep_mcp_orphans()
-            return 0
+            return recovered
 
         _max_workers = _sched._resolve_max_parallel_workers()
         if verbose:
@@ -204,9 +211,9 @@ def _tick_admitted(
                     _sched.logger.error("Cron job future failed: %s", exc)
                     _results.append(False)
             _sched._sweep_mcp_orphans()
-            return sum(_results)
+            return recovered + sum(_results)
 
         _sched._sweep_mcp_orphans_when_all_done(_all_futures)
-        return sum(_results)
+        return recovered + sum(_results)
     finally:
         _sched._release_tick_lock(lock_fd)

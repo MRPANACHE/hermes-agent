@@ -175,6 +175,8 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
         monkeypatch.setattr(ctypes, 'WinDLL', failed_config_dll)
 
     def assign(job, proc):
+        from tests.hermes_cli.windows_process_observation import assert_initial_threads_suspended
+
         children.append(proc)
         # CREATE_SUSPENDED readies the first thread with a pending suspend: it reports
         # Waiting/Suspended (psutil's "stopped") only once the scheduler has run it into

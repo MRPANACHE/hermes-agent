@@ -372,6 +372,11 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     (fake_hermes_home / "memories").mkdir()
     (fake_hermes_home / "skills").mkdir()
     monkeypatch.setenv("HERMES_HOME", str(fake_hermes_home))
+    # The browser harness keeps daemon pid files and sockets under ~/.config/browser-harness, which HOME
+    # (kept below) does not redirect. Outside tmp_path, like the relay plugins file.
+    for name in ("BROWSER_HARNESS_HOME", "BH_RUNTIME_DIR", "BH_RUNTIME_DIR_SHARED", "BH_TMP_DIR", "BH_TMP_DIR_SHARED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BH_HOME", str(tmp_path_factory.getbasetemp() / "browser-harness" / tmp_path.name))
     # A test that pins the process home (hermes_constants.pin_process_hermes_home) must not
     # leak that module-global into the next test's routed-profile decisions.
     try:

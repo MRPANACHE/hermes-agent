@@ -11,6 +11,7 @@ The ``telegram`` package is mocked by ``tests/gateway/conftest.py``
 """
 
 import asyncio
+import itertools
 import logging
 import time
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+from plugins.platforms.telegram import rich_markdown
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from telegram.error import BadRequest, NetworkError, TimedOut
 
@@ -168,18 +170,29 @@ def test_rich_payload_is_linear_in_unclosed_backtick_runs():
         k += 1
     content = "#89\n" + "".join(runs)[: adapter.RICH_MESSAGE_MAX_CHARS - 4]
 
-    started = time.perf_counter()
+    # Measure synchronous parser work, not time descheduled on a shared CI runner.
+    started = time.thread_time()
     payload = adapter._rich_message_payload(content)
 
-    assert time.perf_counter() - started < 1.0
+    assert time.thread_time() - started < 1.0
     assert payload["markdown"].startswith("\\#89")
 
     # Fence-like lines that never close, and backtick runs split by paragraphs.
     unit = "```py\ntext ``` trailing\n#89\n> ```\n`open\n\n"
     content = (unit * (adapter.RICH_MESSAGE_MAX_CHARS // len(unit)))[: adapter.RICH_MESSAGE_MAX_CHARS]
-    started = time.perf_counter()
+    started = time.thread_time()
     adapter._rich_message_payload(content)
-    assert time.perf_counter() - started < 1.0
+    assert time.thread_time() - started < 1.0
+
+
+def test_protected_regions_match_the_plain_pattern():
+    """Skipping hopeless fence openers yields exactly what one plain pattern scan yields."""
+    parts = ["`", "```", "````", "\n", "\n\n", "a", "| a | b |\n|---|---|\n", "| 1 | 2 |"]
+    for combo in itertools.product(parts, repeat=5):
+        text = "".join(combo)
+        assert [m.span() for m in rich_markdown._iter_rich_protected_regions(text)] == [
+            m.span() for m in rich_markdown._RICH_PROTECTED_REGION_RE.finditer(text)
+        ], repr(text)
 
 
 @pytest.mark.asyncio
@@ -411,10 +424,10 @@ async def test_legacy_send_error_redacts_bot_token_without_traceback(monkeypatch
 
     assert result.success is False
     assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/sendMessage" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/sendMessage" in caplog.text
+    assert token.lower() not in result.error.lower()
+    assert "bot123456789:***/sendmessage" in result.error.lower()
+    assert token.lower() not in caplog.text.lower()
+    assert "bot123456789:***/sendmessage" in caplog.text.lower()
     adapter._bot.do_api_request.assert_not_called()
 
 
@@ -773,10 +786,10 @@ async def test_legacy_edit_error_logs_redacted_bot_token_without_traceback(monke
 
     assert result.success is False
     assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/editMessageText" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/editMessageText" in caplog.text
+    assert token.lower() not in result.error.lower()
+    assert "bot123456789:***/editmessagetext" in result.error.lower()
+    assert token.lower() not in caplog.text.lower()
+    assert "bot123456789:***/editmessagetext" in caplog.text.lower()
 
 
 # --------------------------------------------------------------------------

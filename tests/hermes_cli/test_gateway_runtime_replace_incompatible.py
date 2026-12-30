@@ -201,3 +201,73 @@ def test_replacement_never_targets_itself(home, monkeypatch):
     monkeypatch.setattr(replace, "_install_root", lambda: home)
     monkeypatch.setattr(replace, "_identify", lambda h, timeout: (home, _owner_payload(home, os.getpid(), 1)))
     assert replace.replace_incompatible_owner(home, deadline=time.monotonic() + 5) == "owner_unverified"
+
+
+# --- a standalone profile and the default gateway ----------------------------------------------------
+
+@pytest.fixture
+def named_profile(home, monkeypatch):
+    """A named profile without a live gateway beside an older default gateway that does answer."""
+    from hermes_cli import gateway_runtime_discovery as discovery
+    profile = home / "profiles" / "mara"
+    profile.mkdir(parents=True)
+    (home / "config.yaml").write_text("gateway:\n  multiplex_profiles: true\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(replace, "_install_root", lambda: home)
+
+    def identify(control, *, timeout):
+        if control == home:
+            return _owner_payload(home, 4242, 1)
+        raise FileNotFoundError
+
+    monkeypatch.setattr(discovery, "query_identify", identify)
+    return profile
+
+
+def test_a_restarting_standalone_profile_never_judges_or_stops_the_default_gateway(named_profile):
+    import time
+    (named_profile / "config.yaml").write_text("gateway:\n  standalone: true\n", encoding="utf-8")
+
+    assert runtime.discover_gateway_endpoint(named_profile).state == "absent"
+    # Its own gateway can also vanish between discovery and the stop.
+    assert replace._identify(named_profile, timeout=1) is None
+    assert replace.replace_incompatible_owner(named_profile, deadline=time.monotonic() + 5) is None
+
+
+def test_a_served_profile_still_finds_the_older_default_gateway(named_profile):
+    (named_profile / "config.yaml").write_text("{}\n", encoding="utf-8")
+
+    found = runtime.discover_gateway_endpoint(named_profile)
+    assert (found.state, found.reason_code) == ("incompatible", "runtime_protocol")
+    identified = replace._identify(named_profile, timeout=1)
+    assert identified is not None and identified[1]["pid"] == 4242
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("served", [None, [], ["default", "vera"], [{"profile_id": "vera", "home": "/elsewhere/vera"}]])
+def test_a_default_gateway_that_does_not_list_the_profile_is_never_stopped(named_profile, home, owner, served, monkeypatch):
+    """A broken own config hides ``gateway.standalone: true``; the default gateway's own record still
+    says it does not serve this profile."""
+    import time
+    from gateway.status import get_process_start_time
+    (named_profile / "config.yaml").write_text("gateway: [standalone: true\n", encoding="utf-8")
+    payload = _owner_payload(home, owner.pid, get_process_start_time(owner.pid))
+    if served is not None:
+        payload["served_profiles"] = served
+    monkeypatch.setattr(replace, "_identify", lambda h, timeout: (home, payload))
+
+    assert replace.replace_incompatible_owner(named_profile, deadline=time.monotonic() + 5) == "owner_unverified"
+    assert owner.poll() is None
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("by_name", [True, False])
+def test_a_default_gateway_that_serves_the_profile_is_still_replaced(named_profile, home, owner, by_name, monkeypatch):
+    import time
+    from gateway.status import get_process_start_time
+    payload = _owner_payload(home, owner.pid, get_process_start_time(owner.pid))
+    payload["served_profiles"] = ["default", "mara"] if by_name else [{"profile_id": "x", "home": str(named_profile)}]
+    monkeypatch.setattr(replace, "_identify", lambda h, timeout: (home, payload))
+
+    assert replace.replace_incompatible_owner(named_profile, deadline=time.monotonic() + 15) is None
+    assert owner.wait(5) is not None

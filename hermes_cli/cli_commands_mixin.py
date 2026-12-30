@@ -287,7 +287,7 @@ def _browser_connect(cli, cdp_url: str) -> None:
         return
     cdp_url, port = normalized
     # Clear any existing browser sessions so the next tool call uses the new backend
-    _probe("browser.session_lifecycle", "cleanup_all_browsers", None)
+    _probe("browser.session_lifecycle", "reap_browsers_for_switch", None)
     print()
     # Already serving CDP? For the default-local URL probe both loopbacks: a squatter
     # on 127.0.0.1:<port> (e.g. an IDE debugger) can push the browser to bind [::1] only.
@@ -327,10 +327,10 @@ def _browser_disconnect(cli) -> None:
         return _say_block(_t("browser.already_default"))
     os.environ.pop("BROWSER_CDP_URL", None)
     with suppress(Exception):
-        from browser.session_lifecycle import cleanup_all_browsers
+        from browser.session_lifecycle import reap_browsers_for_switch
         from browser.session_cdp import stop_cdp_supervisor
         stop_cdp_supervisor("default")
-        cleanup_all_browsers()
+        reap_browsers_for_switch()
     _say_block(_t("browser.disconnected"), f"   {_t('browser.reverted')}")
     if hasattr(cli, '_pending_input'):
         cli._pending_input.put(AutomaticPrompt(

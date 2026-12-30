@@ -738,6 +738,7 @@ export const de: Translations = {
       "Board „{name}“ archivieren? Es wird nach boards/_archived/ verschoben, sodass du es später wiederherstellen kannst. Aufgaben auf diesem Board erscheinen nirgendwo mehr in der UI.",
     archiveBoardTitle: "Dieses Board archivieren",
     boardSwitcherHint: "Mit Boards kannst du voneinander unabhängige Arbeitsabläufe trennen",
+    boardUnreadable: "nicht lesbar",
     taskCreatedWarning: "Aufgabe erstellt, aber: ",
     moveFailed: "Verschieben fehlgeschlagen: ",
     bulkFailed: "Bulk: ",

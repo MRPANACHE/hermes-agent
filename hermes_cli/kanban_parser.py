@@ -113,7 +113,7 @@ _BOARD_SPECS = [
                   "Default is to move it to boards/_archived/ so it's recoverable."),
     ], aliases=["remove", "delete"], help="Archive (default) or delete a board"),
     _cmd("switch", [_SLUG], aliases=["use"], help="Set the active board for subsequent CLI calls"),
-    _cmd("show", aliases=["current"], help="Print the currently-active board slug"),
+    _cmd("show", [_json_flag()], aliases=["current"], help="Print the currently-active board slug"),
     _cmd("rename", [_SLUG, _arg("name", help="New display name")],
          help="Change a board's human-readable display name (slug is immutable)"),
     _cmd("set-default-workdir", [
@@ -255,6 +255,13 @@ _SPECS = [
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
+    _cmd("set-skills", [
+        _TASK_ID,
+        _arg("--skill", action="append", dest="skills", metavar="NAME",
+             help="Replace force-loaded skills (repeat for each name)"),
+        _arg("--clear", action="store_true", help="Remove all extra force-loaded skills"),
+        _arg("--reason", required=True, help="Reason recorded with the before/after skills audit"),
+    ], help="Replace skills on an idle card without resuming it (orchestrator-only)"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
         _TASK_ID,
@@ -323,6 +330,7 @@ _SPECS = [
     ], help="Mark one or more tasks blocked"),
     _cmd("schedule", [
         _TASK_ID,
+        _arg("--at", default=None, help="Future ISO timestamp with explicit timezone; omit for manual wake"),
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
         _arg("--until", metavar="ISO8601",
              help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00); the dispatcher "

@@ -670,6 +670,7 @@ export const ar = defineLocale({
       "أرشفة لوحة '{name}'؟ ستُنقَل إلى boards/_archived/ لتتمكن من استرجاعها لاحقًا. المهام على هذه اللوحة لن تظهر بعد الآن في أي مكان في الواجهة.",
     archiveBoardTitle: "أرشفة هذه اللوحة",
     boardSwitcherHint: "تتيح اللوحات فصل تدفقات عمل غير مرتبطة",
+    boardUnreadable: "غير قابلة للقراءة",
     taskCreatedWarning: "تم إنشاء المهمة، لكن: ",
     moveFailed: "فشل النقل: ",
     bulkFailed: "مجموعة: ",
