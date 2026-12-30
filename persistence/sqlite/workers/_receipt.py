@@ -225,7 +225,7 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
                             sequence, operation, payload):
     """One closed durable mutation and receipt; never call a self-committing API here."""
     from ._context import worker_prompt, worker_row_role, worker_sidecars, worker_tail_role, worker_tool_names
-    from ._compression import WORKER_COMPRESSION_HANDLERS, worker_archive
+    from ._compression import WORKER_COMPRESSION_HANDLERS
     from ._lifecycle import WORKER_LIFECYCLE_HANDLERS
     handlers: dict[str, Callable[..., Any]] = {
         **WORKER_LIFECYCLE_HANDLERS,
@@ -255,8 +255,10 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
 
     from ..conversation._store.display_reconcile import DisplayCheckStale, write_with_display_check
 
+    archive = handlers['compression.archive']
+
     def write(check):
-        handlers['compression.archive'] = partial(worker_archive, display_check=check)
+        handlers['compression.archive'] = partial(archive, display_check=check)
         return apply()
 
     # Let the canonical receipt path decide a replay; it normally never calls the handler.
