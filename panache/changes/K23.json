@@ -1,0 +1,8 @@
+{
+  "id": "K23",
+  "title": "reclaim, timeout and stall kill the whole worker tree",
+  "why": "Without this a card that runs past its time or loses its claim leaves child processes working next to the retry.",
+  "files": ["hermes_cli/kanban_db_dispatch.py"],
+  "tests": ["tests/hermes_cli/test_panache_worker_tree_reclaim.py"],
+  "until": null
+}
