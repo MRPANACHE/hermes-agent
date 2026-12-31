@@ -1,0 +1,12 @@
+{
+  "id": "R18",
+  "title": "a lost sidecar reply does not strand the worker journal",
+  "why": "Without this behaviour one late owner reply to a session-sidecar write makes every later save of a long worker turn fail. The maker now resends the entry, so only a regression test remains.",
+  "files": [
+    "tests/agent/test_panache_runtime_session_store.py"
+  ],
+  "tests": [
+    "tests/agent/test_panache_runtime_session_store.py"
+  ],
+  "until": "the maker's own tests cover a lost reply to a committed sidecar write"
+}
