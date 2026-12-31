@@ -1,0 +1,8 @@
+{
+  "id": "K01",
+  "title": "Daily run-hour budget and per-profile share for new Kanban runs",
+  "why": "Without it nothing brakes the fleet's run cost: cards keep starting past the agreed hours per day.",
+  "files": ["hermes_cli/kanban_db_run_limits.py", "hermes_cli/kanban_db.py"],
+  "tests": ["tests/hermes_cli/test_panache_run_limits.py"],
+  "until": null
+}
