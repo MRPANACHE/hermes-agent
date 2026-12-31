@@ -1,0 +1,8 @@
+{
+  "id": "R25",
+  "title": "stop a worker with its whole process tree",
+  "why": "Without this a stopped card worker leaves its command and grandchildren running on a shared host; the adapter gives the maker's tree kill the shape the card dispatcher needs.",
+  "files": ["hermes_cli/panache_process_tree.py"],
+  "tests": ["tests/hermes_cli/test_panache_process_tree.py"],
+  "until": null
+}
