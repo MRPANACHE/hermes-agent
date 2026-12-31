@@ -1,0 +1,8 @@
+{
+  "id": "C04",
+  "title": "a cron run waits out a gateway restart",
+  "why": "Without this every scheduled agent run that fires during a gateway restart fails instead of being submitted a little later.",
+  "files": ["cron/scheduler_authority.py"],
+  "tests": ["tests/cron/test_panache_cron_waits_for_restart.py"],
+  "until": null
+}
