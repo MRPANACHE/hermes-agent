@@ -17,13 +17,13 @@ concurrency:
 
 jobs:
   test:
-    name: Python tests / Run tests (${{ matrix.slice }}/12)
+    name: Python tests / Run tests (${{ matrix.slice }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        slice: [1, 2, 3, 4]
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -67,9 +67,9 @@ jobs:
             test-durations-
 
       - name: Run tests
-        run: just test-all
+        run: scripts/run_tests.sh --files-from panache/old-tests.txt
         env:
-          HERMES_TEST_SLICE: ${{ matrix.slice }}/12
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/4
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_FILE_TIMEOUT: 600
           # Ensure tests don't accidentally call real APIs

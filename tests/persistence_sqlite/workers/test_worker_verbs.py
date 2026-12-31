@@ -1,5 +1,4 @@
-"""The receipted worker verbs (session rows, transcript, titles, usage, compression, delegation ledger): each verb is one
-transaction that a failure injected after its first statement leaves without a trace."""
+"""Each receipted worker verb has one write transaction; an injected failure leaves it without a trace."""
 
 from __future__ import annotations
 
@@ -19,6 +18,7 @@ from persistence.workers.delegations import (
 from persistence.workers.executions import WorkerTurnLease
 from persistence.workers.sessions import WorkerActivity, WorkerBillingRoute
 from tests.fixtures.storage_seed import seed_messages
+from tests.persistence_sqlite.authority._support import counted_transactions
 from tests.persistence_sqlite.workers._support import (
     NOW, SESSION, frozen, ident, one_transaction, owner_started_at, rolls_back, seed_store, store_path, worker_birth,
 )
@@ -99,6 +99,7 @@ class Case:
     fail_at: tuple[str, str] = ("worker_receipts", "INSERT")
     session_key: str | None = None
     store_seed: Callable[[Any, int], None] | None = None
+    reads_before_write: bool = False
 
 
 def _w(verb: str, **kwargs: Any) -> Callable[[Any, dict[str, Any]], Any]:
@@ -177,7 +178,8 @@ CASES = [
             repair_alternation=True, include_row_ids=True, include_compacted=False),
          store_seed=_store_messages),
     Case("compression_boundary", _w("compression_boundary", peer=ConversationPeer(session_key="k", source="cli")), session_key="k"),
-    Case("compact_transcript", _w("compact_transcript", compaction=COMPACTION), store_seed=_store_messages),
+    Case("compact_transcript", _w("compact_transcript", compaction=COMPACTION),
+         store_seed=_store_messages, reads_before_write=True),
     Case("publish_compression_child", _w("publish_compression_child", publication=PUBLICATION),
          store_seed=_store_compression_lock),
     Case("append_compression_transcript", _w("append_compression_transcript", **APPEND), store_seed=_store_messages),
@@ -195,4 +197,10 @@ def test_verb_is_one_transaction(backend, scope_a, frozen, case):
     epoch = seed_store(store, extra=case.store_seed, **_session(case))
     idn = ident(epoch, case.sequence)
     rolls_back(store, path, lambda: case.call(store, idn), *case.fail_at)
-    one_transaction(store, lambda: case.call(store, idn))
+    if case.reads_before_write:
+        # The archive scan is a separate read; the receipt and mutations still commit together.
+        with counted_transactions(store.holder()) as counts:
+            case.call(store, idn)
+        assert counts["write"] == 1 and counts["read"] > 0, counts
+    else:
+        one_transaction(store, lambda: case.call(store, idn))

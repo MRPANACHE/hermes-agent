@@ -5,6 +5,10 @@ from pathlib import Path
 
 import pytest
 
+# Herstel laadt deze twee pas bij eerste gebruik. Vooraf laden, zodat de piek hieronder alleen het
+# geheugen van het herstel meet: upstream draait dit bestand in een gedeelde worker, deze fork per bestand.
+import gateway.session_transcript  # noqa: F401
+import persistence.conversation.messages  # noqa: F401
 from gateway import shutdown_flush
 
 

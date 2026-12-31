@@ -50,7 +50,7 @@ def test_tool_call_failure_names_recorded_http_rejection(monkeypatch, run_inline
     async def _noop_scope(*_args, **_kwargs):
         yield
 
-    async def _call_tool(server, server_name, tool_name, args, progress_callback=None):
+    async def _call_tool(server, server_name, tool_name, args, progress_callback=None, *, session_id=None):
         await _record_429_then_fail("tools/call")
 
     server = SimpleNamespace(name="quota")
