@@ -24,6 +24,7 @@ from browser.supervisor_dialogs import (
     DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S, RECENT_DIALOGS_MAX, _VALID_POLICIES, DialogRecord,
     DialogSupervisionMixin, PendingDialog,
 )
+from browser.panache_frame_login import FrameLoginMixin
 from browser.supervisor_frames import FrameInfo, FrameTrackingMixin
 
 # ``websockets`` costs ~22 ms at import and is only needed once a supervisor connects.
@@ -98,7 +99,7 @@ class SupervisorSnapshot:
         return out
 
 
-class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+class CDPSupervisor(FrameLoginMixin, DialogSupervisionMixin, FrameTrackingMixin):
     """One supervisor per (task_id, cdp_url) pair. ``start()`` spawns a daemon thread
     running its own asyncio loop, connects, attaches to the first page target, enables
     domains and auto-attach. ``snapshot()`` / ``respond_to_dialog()`` / ``evaluate_runtime()``
@@ -221,7 +222,7 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
 
     def evaluate_runtime(self, expression: str, *, return_by_value: bool = True,
                          await_promise: bool = True, timeout: float = 10.0,
-                         session_id: Optional[str] = None) -> dict[str, Any]:
+                         session_id: Optional[str] = None, context_id: Optional[int] = None) -> dict[str, Any]:
         """Evaluate ``expression`` in the page's Runtime context over the live WS.
         Returns ``{"ok": True, "result", "result_type", "document"}`` or ``{"ok": False, "error"}``;
         ``document`` names the top-level document the script was sent to (see ``insert_text``).
@@ -230,19 +231,22 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
 
         ``session_id`` pins the call to a page session the caller validated
         (``current_page_session``), as ``insert_text`` does: it is refused once the supervisor
-        has moved to another session. None = the session the supervisor is on now."""
+        has moved to another session. None = the session the supervisor is on now.
+        A frame found by ``focus_frame`` is named by its own session and, in-process, ``context_id``."""
         loop = self._loop
         if loop is None or not loop.is_running():
             return _fail("supervisor loop is not running")
         with self._state_lock:
             active, current = self._active, self._page_session_id
+            in_frame = current is not None and any(
+                f.cdp_session_id == session_id for f in self._oopifs_on_page_locked(current))
         if not active:
             return _fail("supervisor is not active")
         if not current:
             return _fail("supervisor has no attached page session")
-        if session_id is not None and session_id != current:
+        if session_id is not None and session_id != current and not in_frame:
             return _fail(_SESSION_CHANGED, code="session_changed")
-        session_id = current
+        session_id = session_id or current
 
         async def _eval(params: dict[str, Any]) -> tuple[dict[str, Any], int]:
             # The document count is read on the loop BEFORE the script is sent: a navigation whose
@@ -254,6 +258,8 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             # userGesture: clipboard / fullscreen APIs need user activation.
             params = {"expression": expression, "returnByValue": by_value,
                       "awaitPromise": await_promise, "userGesture": True}
+            if context_id:
+                params["contextId"] = context_id
             return _schedule(_eval(params), loop, timeout=timeout + 1)
 
         try:
