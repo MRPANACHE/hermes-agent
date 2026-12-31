@@ -248,3 +248,19 @@ def enforce_run_limits(conn, task_id: str, source_status: str, now: int) -> bool
                     "evidence_refs": exception["evidence_refs"]} if exception else {"action": "blocked_new_run"})
         _record_hit(conn, task_id, {**hit, **allowed, "enforced": True})
     return exception is not None or not hits
+
+
+def add_comment(kb, conn, task_id: str, author: str, body: str) -> int:
+    """The comment tool's write. A run-limit decision is accepted from the supervisor only, is checked
+    before it is stored, and gets the event that the claim reads, in the same transaction."""
+    decision = _payload(body)
+    if decision.get("schema") != DECISION_SCHEMA:
+        return kb.add_comment(conn, task_id, author=author, body=body)
+    if author != "mara":
+        raise ValueError("run_limit_supervisor_required")
+    with kb.write_txn(conn, allow_nested=True):
+        validate_supervisor_decision(conn, task_id, decision)
+        comment_id = kb.add_comment(conn, task_id, author=author, body=body)
+        kb._append_event(conn, task_id, "run_limit_decision", {
+            "author": author, "via": "kanban_comment", "comment_id": comment_id, "decision": decision})
+    return comment_id

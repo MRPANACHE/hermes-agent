@@ -1008,7 +1008,8 @@ def _handle_comment(args: dict, **kw) -> str:
     # with what reads as a system directive. See #19713.
     author = _persisted_identity()
     with _board(args.get("board")) as (kb, conn):
-        cid = kb.add_comment(conn, tid, author=author, body=str(body))
+        from hermes_cli.kanban_db_run_limits import add_comment
+        cid = add_comment(kb, conn, tid, author, str(body))
         return _ok(task_id=tid, comment_id=cid)
 
 
