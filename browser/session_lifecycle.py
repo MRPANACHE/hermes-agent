@@ -645,6 +645,10 @@ def emergency_cleanup_all_sessions() -> None:
     bs._cleanup_done = True
     if bs._active_sessions:
         logger.info("Emergency cleanup: closing %s active session(s)...", len(bs._active_sessions))
+    def _keep_foreign_daemons():
+        from tools.panache_daemon_owner import forget_foreign_daemons
+        forget_foreign_daemons()  # before the sweep: exit leaves another live process's daemon alone
+    _best_effort("Shared harness daemon check", _keep_foreign_daemons)
     _best_effort("Browser cleanup on exit", cleanup_all_browsers)
     with bs._cleanup_lock:
         bs._active_sessions.clear()
