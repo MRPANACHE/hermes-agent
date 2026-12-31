@@ -31,6 +31,7 @@ from hermes_cli.process_identity import (
 from hermes_constants import get_hermes_home, hermes_home_key
 from pm.environments import site_import_paths
 from tools import browser_harness_lease as harness_lease
+from tools.panache_daemon_owner import foreign_daemon
 from tools.browser_harness_dirs import (
     daemon_env, daemon_identity, harness_current_target, harness_endpoint, harness_owner, harness_pid_file,
     namespace_harness_dirs, sidecar_daemon_name)
@@ -850,7 +851,7 @@ def stop_released_daemons(daemons) -> None:
         with _daemon_lock(daemon):
             with _driven_daemons_lock:
                 reused = daemon in _driven_daemons
-            if not reused:
+            if not reused and not foreign_daemon(daemon):
                 _reload_daemons([daemon])
 
 

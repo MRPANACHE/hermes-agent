@@ -1,0 +1,13 @@
+{
+  "id": "C13",
+  "title": "a browser daemon is stopped by its maker on session teardown and process exit",
+  "why": "Processes of one profile share a harness daemon; a finished cron worker reloaded the daemon the live gateway was driving.",
+  "files": [
+    "tools/panache_daemon_owner.py",
+    "tools/browser_use_cli.py",
+    "browser/session_lifecycle.py",
+    "tests/tools/test_panache_daemon_owner.py"
+  ],
+  "tests": ["tests/tools/test_panache_daemon_owner.py"],
+  "until": null
+}
