@@ -226,6 +226,7 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
     from ._context import worker_prompt, worker_row_role, worker_sidecars, worker_tail_role, worker_tool_names
     from ._compression import WORKER_COMPRESSION_HANDLERS
     from ._lifecycle import WORKER_LIFECYCLE_HANDLERS
+    from ._panache_display_precheck import with_display_precheck
     handlers = {
         **WORKER_LIFECYCLE_HANDLERS,
         **WORKER_COMPRESSION_HANDLERS,
@@ -246,7 +247,8 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
     }
     return apply_worker_receipt(holder, epoch=epoch, execution_id=execution_id, session_id=session_id,
                                 generation=generation, sequence=sequence, operation=operation,
-                                payload=payload, handlers=handlers)
+                                payload=payload,
+                                handlers=with_display_precheck(holder, session_id, operation, handlers))
 
 
 def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation, sequence,

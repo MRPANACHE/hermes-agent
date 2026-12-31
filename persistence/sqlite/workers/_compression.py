@@ -268,7 +268,7 @@ def _watermarks(payload):
             raise AuthorityRefusal('invalid_params')
 
 
-def worker_archive(holder, conn, sid, payload):
+def worker_archive(holder, conn, sid, payload, *, display_check=None):
     _fields(payload, ('messages', 'model_config_patch', 'watermark', 'lock_holder', 'tail_count'),
             optional=('carried_messages', 'covered_ids', 'unresolved_held', 'held_for_cas', 'system_prompt'))
     system_prompt = payload.get('system_prompt')
@@ -303,7 +303,8 @@ def worker_archive(holder, conn, sid, payload):
         raise AuthorityRefusal('invalid_params')
     value = archive_on_connection(holder, conn, sid, payload['messages'], model_config_patch=patch,
         watermark=payload['watermark'], lock_holder=payload['lock_holder'], tail_count=payload['tail_count'],
-        carried_messages=carried, covered_ids=covered, unresolved_held=unresolved, held_for_cas=cas, system_prompt=system_prompt)
+        carried_messages=carried, covered_ids=covered, unresolved_held=unresolved, held_for_cas=cas, system_prompt=system_prompt,
+        display_check=display_check)
     return {'value': value, 'annotations': row_annotations(payload['messages'])}
 
 
