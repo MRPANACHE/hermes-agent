@@ -1,0 +1,8 @@
+{
+  "id": "R13",
+  "title": "wait out a planned gateway shutdown",
+  "why": "Without this a scheduled run that fires while the gateway is shutting down fails and that fire is lost.",
+  "files": ["hermes_cli/panache_cron_wait.py", "hermes_cli/gateway_client.py"],
+  "tests": ["tests/hermes_cli/test_panache_cron_drain_wait.py"],
+  "until": null
+}
