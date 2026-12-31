@@ -1,0 +1,8 @@
+{
+  "id": "K02",
+  "title": "Supervisor decision that lets one card through the run limit",
+  "why": "The supervisor agent cannot release an urgent card once the day budget is spent; the card waits until midnight.",
+  "files": ["hermes_cli/kanban_db_run_limits.py", "tools/kanban_tools.py"],
+  "tests": ["tests/tools/test_panache_run_limit_decision.py"],
+  "until": null
+}
