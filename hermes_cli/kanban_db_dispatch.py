@@ -375,10 +375,11 @@ def _pid_recycled(pid: Optional[int], started_at) -> bool:
 
 
 def _kill_fn(signal_fn) -> Optional[Callable[[int, int], None]]:
-    """``signal_fn`` test hook, else ``os.kill`` when the platform has one."""
+    """``signal_fn`` test hook, else a signal to the worker's whole process tree."""
     if signal_fn is not None:
         return signal_fn
-    return os.kill if hasattr(os, "kill") else None
+    from hermes_cli.panache_process_tree import kill_worker_tree
+    return kill_worker_tree if hasattr(os, "kill") else None
 
 
 def _poll_worker_exit(pid: int, started_at: Optional[int] = None) -> bool:
@@ -1017,6 +1018,8 @@ class _DeadWorker:
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
         # doesn't show a phantom crash for a quota wall.
+        if self.event_payload.get("infrastructure"):
+            return "interrupted"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -1138,6 +1141,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
         ).fetchall()
         host_prefix = _kb._host_prefix()
         from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.panache_transport_loss import mark_transport_loss
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1159,6 +1163,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board, conn=conn)
             apply_attempt_note(conn, row["id"], pid, dead)
+            mark_transport_loss(conn, row["id"], row["claim_lock"], dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1201,7 +1206,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 sweep.rate_limited.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
-                sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
+                if not dead.event_payload.get("infrastructure"):  # the breaker counts card faults only
+                    sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
     return sweep
 
 
@@ -2457,7 +2463,8 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
     """The profile owner executes; this subprocess only waits for its receipt. ``-P``: cwd is the
     task workspace, and a Hermes worktree there must not shadow the tree pinned on PYTHONPATH."""
-    return [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
+    from hermes_cli.kanban_worker_transport import cli_worker_argv
+    return cli_worker_argv(task, profile_arg, hermes_home) or [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
@@ -2614,7 +2621,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
     from cron.scheduler_worker_env import anchor_pythonpath, pin_hermes_tree_on_pythonpath
-    env = anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
+    if cmd[0] == sys.executable:  # a launcher from HERMES_BIN picks its own release: never pin ours into it
+        env = anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
     # A worker spawned by a managed systemd gateway must leave the gateway's cgroup before startup, or
     # restarting the service kills it mid-handoff. Assignee's scope: its .env may lower the memory limit.
     with (_worker_profile_scope(profile_home) if profile_home else contextlib.nullcontext()):

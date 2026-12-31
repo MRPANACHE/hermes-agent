@@ -38,6 +38,7 @@ from tools.mcp.schema import (
     _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
     _truncate_mcp_text_result)
 from tools.mcp.call_failures import _TOOL_CALL_REJECTIONS, _http_rejection_detail, _mcp_call_failed_message
+from tools.mcp.panache_session_meta import add_session_meta, session_kwargs
 from tools.mcp.errors import (
     _TOOL_CALL_STATUSES, _auth_error_detail, _is_auth_error, _is_session_expired_error, _is_ts_session_gate_error)
 from tools.mcp.errors import liveness_for
@@ -561,7 +562,8 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
         state = result.request_state
 
 
-async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
+async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None,
+                                       *, session_id: str | None = None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -576,6 +578,7 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
+    add_session_meta(extra, session_id)
     _call_coro = _call_tool_answering_input(server.session, server_name, tool_name, args, extra)
     _watch_children = getattr(server, "_watch_stdio_children", None)
     if not inspect.iscoroutinefunction(_watch_children):
@@ -831,7 +834,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 reached_server = request["sent"] = True
                 try:
                     result = await _call_tool_racing_stdio_death(
-                        server, server_name, tool_name, args, _on_progress if report is not None else None)
+                        server, server_name, tool_name, args, _on_progress if report is not None else None,
+                        **session_kwargs(kwargs))
                 except Exception as exc:
                     if _never_reached_server(exc) or 401 in statuses.values():
                         reached_server = prev_reached

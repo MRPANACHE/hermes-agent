@@ -1,0 +1,15 @@
+{
+  "id": "C15",
+  "title": "vault fill reaches a login form inside a cross-origin frame",
+  "why": "A frameset or embedded login serves the form from another origin than the top page, so the fill was refused and the sign-in failed.",
+  "files": [
+    "browser/panache_frame_login.py",
+    "browser/supervisor.py",
+    "browser/supervisor_frames.py",
+    "tools/panache_vault_frames.py",
+    "tools/browser_vault_tool.py",
+    "tests/tools/test_panache_browser_vault_frames.py"
+  ],
+  "tests": ["tests/tools/test_panache_browser_vault_frames.py"],
+  "until": "the maker's vault fill works inside a cross-origin frame"
+}

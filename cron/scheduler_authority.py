@@ -211,7 +211,9 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                     return tuple(early)
             return asyncio.run_coroutine_threadsafe(
                 observe(lambda op, data: operation(authority, op, data)), loop).result()
-        return asyncio.run(remote())
+        from hermes_cli.panache_cron_wait import wait_for_drain
+        with wait_for_drain():  # nothing is submitted yet, so waiting never runs a fire twice
+            return asyncio.run(remote())
     except Exception as exc:
         if attempted:
             raise CronExecutionUnknown(f'Cron execution unverified; reconcile {journal}: {exc}') from exc

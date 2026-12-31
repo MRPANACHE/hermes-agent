@@ -1,0 +1,13 @@
+{
+  "id": "R22",
+  "title": "an aborted request releases the MCP login lock",
+  "why": "Without it one HTTP timeout leaves the sign-in lock of that MCP server held until the generator happens to be collected, and every later request to it waits.",
+  "files": [
+    "tools/mcp/auth/coordinator.py",
+    "tests/tools/mcp/test_panache_oauth_abort_releases.py"
+  ],
+  "tests": [
+    "tests/tools/mcp/test_panache_oauth_abort_releases.py"
+  ],
+  "until": "the maker's release closes the inner auth flow itself (its main branch already does)"
+}

@@ -534,7 +534,7 @@ def check_respawn_guard(
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
     ).fetchone()
-    infrastructure = (latest_run is not None and latest_run["outcome"] == "spawn_failed"
+    infrastructure = (latest_run is not None and latest_run["outcome"] in ("spawn_failed", "interrupted")
                       and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
