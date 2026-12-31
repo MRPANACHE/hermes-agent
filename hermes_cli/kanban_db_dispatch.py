@@ -375,10 +375,11 @@ def _pid_recycled(pid: Optional[int], started_at) -> bool:
 
 
 def _kill_fn(signal_fn) -> Optional[Callable[[int, int], None]]:
-    """``signal_fn`` test hook, else ``os.kill`` when the platform has one."""
+    """``signal_fn`` test hook, else a signal to the worker's whole process tree."""
     if signal_fn is not None:
         return signal_fn
-    return os.kill if hasattr(os, "kill") else None
+    from hermes_cli.panache_process_tree import kill_worker_tree
+    return kill_worker_tree if hasattr(os, "kill") else None
 
 
 def _poll_worker_exit(pid: int, started_at: Optional[int] = None) -> bool:
