@@ -1,0 +1,13 @@
+{
+  "id": "K21",
+  "title": "a lost connection to the owner is not a card crash",
+  "why": "Without this a gateway that stops or stalls under a worker spends the card's failure budget and blocks the card; when both sides record the loss, the attempt goes back in the queue after a cooldown instead.",
+  "files": [
+    "hermes_cli/panache_transport_loss.py",
+    "hermes_cli/kanban_worker_client.py",
+    "hermes_cli/kanban_db_dispatch.py",
+    "hermes_cli/kanban_db_respawn_guard.py"
+  ],
+  "tests": ["tests/hermes_cli/test_panache_transport_loss.py"],
+  "until": null
+}
