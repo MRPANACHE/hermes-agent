@@ -1,0 +1,15 @@
+{
+  "id": "R16",
+  "title": "worker compaction keys the archive outside the write lock",
+  "why": "Without it a compaction in a compute worker reads and hashes the whole chat while holding the database writer, and other writes such as a cron submit fail.",
+  "files": [
+    "persistence/sqlite/workers/_panache_display_precheck.py",
+    "persistence/sqlite/workers/_receipt.py",
+    "persistence/sqlite/workers/_compression.py",
+    "tests/persistence_sqlite/workers/test_panache_display_precheck.py"
+  ],
+  "tests": [
+    "tests/persistence_sqlite/workers/test_panache_display_precheck.py"
+  ],
+  "until": "the maker's compression.archive receipt checks display keys before its write"
+}
