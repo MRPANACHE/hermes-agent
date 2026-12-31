@@ -1,0 +1,14 @@
+{
+  "id": "R02",
+  "title": "session id in MCP request metadata",
+  "why": "Without it an MCP server behind a shared connection cannot tell which agent session is calling, so it cannot bind the work to that session.",
+  "files": [
+    "tools/mcp/panache_session_meta.py",
+    "tools/mcp/handlers.py",
+    "tests/tools/test_panache_mcp_native_session_metadata.py"
+  ],
+  "tests": [
+    "tests/tools/test_panache_mcp_native_session_metadata.py"
+  ],
+  "until": "the maker sends the calling session id with MCP tool calls"
+}
