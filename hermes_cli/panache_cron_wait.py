@@ -1,4 +1,4 @@
-"""Een cronvuring wacht een geplande gateway-afsluiting uit (R13).
+"""Een cronvuring wacht een geplande gateway-afsluiting uit (R13) en krijgt tijd om in te dienen (C05).
 
 Alleen aanroepen binnen ``wait_for_drain()`` wachten; andere clients houden het antwoord van de
 maker. Er is dan nog niets ingediend, dus wachten voert niets twee keer uit.
@@ -11,6 +11,8 @@ from pathlib import Path
 import time
 
 DRAIN_WAIT_S = 300.0
+# Indienen wacht op de eigenaar, die bij lange state.db-schrijfacties pas na minuten antwoordt.
+RPC_BUDGETS = {"cron.submit": 240}
 _WAIT_FOR_DRAIN: contextvars.ContextVar[bool] = contextvars.ContextVar("wait_for_drain", default=False)
 
 

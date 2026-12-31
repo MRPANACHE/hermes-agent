@@ -1,0 +1,8 @@
+{
+  "id": "C05",
+  "title": "240 s to submit a cron run",
+  "why": "Without this a submission is given up after 30 s while the owner is in a long database write, and the run ends up in an unknown state.",
+  "files": ["hermes_cli/panache_cron_wait.py", "hermes_cli/gateway_client.py"],
+  "tests": ["tests/hermes_cli/test_panache_cron_submit_budget.py"],
+  "until": null
+}
