@@ -1402,9 +1402,12 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         except StopAsyncIteration:
             self._persist_oauth_metadata_if_changed()
         finally:
-            if resource_lock_released:
-                with anyio.CancelScope(shield=True):
+            with anyio.CancelScope(shield=True):
+                if resource_lock_released:
                     await self.context.lock.acquire()
+                # httpx closes this flow when a yielded request fails (a timeout). Close the inner one here, in
+                # the task that holds the SDK's lock and the refresh fence, not whenever it is collected.
+                await inner.aclose()
         if retry_after_concurrent_auth:
             yield request
             self._persist_oauth_metadata_if_changed()
