@@ -278,8 +278,8 @@ def _served_by_multiplexer(home: Path, *, timeout: float) -> GatewayDiscovery | 
     answers for it, and its ``identify`` lists the home under ``served_profiles``. Only the
     multiplexer's live descriptor proves service; a held ``gateway.lock`` alone does not."""
     from hermes_cli.gateway_runtime_discovery import DiscoveryError, query_identify
-    from hermes_cli.gateway_runtime_multiplex import multiplexer_root_for
-    root = multiplexer_root_for(home)
+    from hermes_cli.panache_standalone import consultable_multiplexer_root
+    root = consultable_multiplexer_root(home)
     if root is None:
         return None
     try:

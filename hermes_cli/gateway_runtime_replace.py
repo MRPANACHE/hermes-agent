@@ -44,8 +44,8 @@ def _identify(home: Path, timeout: float) -> tuple[Path, dict] | None:
     """``(control_home, identify payload)`` of the process answering for *home*: its own socket, or
     the default multiplexer's for a served named profile (the same order discovery uses)."""
     from hermes_cli.gateway_runtime_discovery import query_identify
-    from hermes_cli.gateway_runtime_multiplex import multiplexer_root_for
-    for control in (home, multiplexer_root_for(home)):
+    from hermes_cli.panache_standalone import consultable_multiplexer_root
+    for control in (home, consultable_multiplexer_root(home)):
         if control is None:
             continue
         try:
@@ -153,6 +153,9 @@ def replace_incompatible_owner(home: Path, *, deadline: float) -> str | None:
     verdict = _verified_owner(control, payload)
     if isinstance(verdict, str):
         return verdict
+    from hermes_cli.panache_standalone import gateway_serves
+    if control != home and not gateway_serves(payload, home):
+        return "owner_unverified"  # other profiles live on it: only its own record makes it ours to stop
     pid, start_time = verdict
     _write_planned_stop(control, pid, start_time)
     graceful = min(_GRACEFUL_STOP_SECONDS, max(deadline - time.monotonic() - _FORCED_STOP_SECONDS, 1.0))
