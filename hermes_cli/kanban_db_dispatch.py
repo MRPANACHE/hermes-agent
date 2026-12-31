@@ -2463,7 +2463,8 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
     """The profile owner executes; this subprocess only waits for its receipt. ``-P``: cwd is the
     task workspace, and a Hermes worktree there must not shadow the tree pinned on PYTHONPATH."""
-    return [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
+    from hermes_cli.kanban_worker_transport import cli_worker_argv
+    return cli_worker_argv(task, profile_arg, hermes_home) or [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
@@ -2620,7 +2621,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
     from cron.scheduler_worker_env import anchor_pythonpath, pin_hermes_tree_on_pythonpath
-    env = anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
+    if cmd[0] == sys.executable:  # a launcher from HERMES_BIN picks its own release: never pin ours into it
+        env = anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
     # A worker spawned by a managed systemd gateway must leave the gateway's cgroup before startup, or
     # restarting the service kills it mid-handoff. Assignee's scope: its .env may lower the memory limit.
     with (_worker_profile_scope(profile_home) if profile_home else contextlib.nullcontext()):
