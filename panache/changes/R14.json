@@ -1,0 +1,12 @@
+{
+  "id": "R14",
+  "title": "a standalone profile never stops the shared gateway",
+  "why": "Without this a client of a standalone profile whose own gateway is restarting judges the default gateway too old and stops it, taking every other profile down.",
+  "files": [
+    "hermes_cli/panache_standalone.py",
+    "hermes_cli/gateway_runtime.py",
+    "hermes_cli/gateway_runtime_replace.py"
+  ],
+  "tests": ["tests/hermes_cli/test_panache_standalone.py"],
+  "until": null
+}
