@@ -1,0 +1,13 @@
+{
+  "id": "R08",
+  "title": "reading the Codex login waits as long as a refresh",
+  "why": "Without it a session that reads the login while another process refreshes it gives up after 15 seconds and fails, although the refresh may take longer.",
+  "files": [
+    "hermes_cli/auth_codex.py",
+    "tests/hermes_cli/test_panache_codex_read_lock.py"
+  ],
+  "tests": [
+    "tests/hermes_cli/test_panache_codex_read_lock.py"
+  ],
+  "until": "the maker's Codex token read waits as long as a refresh may hold the auth store lock"
+}
