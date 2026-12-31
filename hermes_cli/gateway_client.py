@@ -276,7 +276,8 @@ class GatewayClient:
             except (ConnectionClosed, OSError) as exc:
                 # The frame may have left before the socket died: the same unknown outcome as a lost answer.
                 raise GatewayClientError(DISCONNECTED) from exc
-            budget = DEFAULT_RPC_TIMEOUT if _timeout is None else _timeout
+            from hermes_cli.panache_cron_wait import RPC_BUDGETS
+            budget = RPC_BUDGETS.get(method, DEFAULT_RPC_TIMEOUT) if _timeout is None else _timeout
             return await asyncio.wait_for(future, None if budget == float("inf") else budget)
         finally:
             self.pending.pop(rid, None)
