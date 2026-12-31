@@ -1,0 +1,13 @@
+{
+  "id": "R20",
+  "title": "plugin sections stay in the system prompt after a resume",
+  "why": "Without it a resumed session finds no plugin sections in its stored prompt, because the profile line sits between them and the timestamp, and the next rebuild compares against an empty set.",
+  "files": [
+    "agent/system_prompt.py",
+    "tests/agent/test_panache_plugin_prompt_native_resume.py"
+  ],
+  "tests": [
+    "tests/agent/test_panache_plugin_prompt_native_resume.py"
+  ],
+  "until": "the maker restores plugin sections from a prompt that has the profile line after them"
+}
