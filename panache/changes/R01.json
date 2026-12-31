@@ -1,0 +1,16 @@
+{
+  "id": "R01",
+  "title": "instruction files only through a PR working copy",
+  "why": "Without it every agent write to AGENTS.md or SOUL.md in a repository working copy waits for an approval. The operator agreed that only live instruction sources keep asking.",
+  "files": [
+    "tools/instruction_worktree_writes.py",
+    "tools/builtin/files/guards.py",
+    "tools/builtin/files/operations.py",
+    "tools/builtin/files/tool.py",
+    "tests/tools/test_panache_instruction_worktree_writes.py"
+  ],
+  "tests": [
+    "tests/tools/test_panache_instruction_worktree_writes.py"
+  ],
+  "until": null
+}
