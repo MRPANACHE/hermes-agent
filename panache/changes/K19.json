@@ -1,0 +1,8 @@
+{
+  "id": "K19",
+  "title": "Kanban worker transport per profile (module worker or CLI)",
+  "why": "Profiles that still run another release cannot take the module worker; their cards would fail without a launch through their own CLI. Drop the setting for a profile that moves to this line.",
+  "files": ["hermes_cli/kanban_worker_transport.py", "hermes_cli/kanban_db_dispatch.py"],
+  "tests": ["tests/hermes_cli/test_panache_worker_transport.py"],
+  "until": "all participants on the slim line"
+}
