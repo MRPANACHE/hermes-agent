@@ -407,8 +407,9 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         # cron/kanban work or admission), and the next client starts a fresh one.
         if sessions_only is None:
             sessions_only = os.environ.get("HERMES_SINGLE_QUERY_SESSION") == "1"
-        result = refused or await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True,
-                                                    sessions_only=sessions_only)
+        from hermes_cli.panache_cron_wait import ensure_outside_drain
+        result = refused or await asyncio.to_thread(ensure_outside_drain, ensure_gateway_runtime, home,
+                                                    idle_exit=True, sessions_only=sessions_only)
         if not attachable(result) or (_REFUSE_RESTART_WAIT.get() and result.state != "ready"):
             detail = getattr(result, "detail", None)
             if result.reason_code == "runtime_exited" and detail:
