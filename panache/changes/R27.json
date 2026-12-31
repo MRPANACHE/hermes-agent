@@ -1,0 +1,8 @@
+{
+  "id": "R27",
+  "title": "own CI and change register",
+  "why": "The maker's workflows need runners this repository does not have; without our own run and register no change on our line is proven before an agent uses it.",
+  "files": [".github/workflows/panache-ci.yaml", "panache/check_changes.py"],
+  "tests": [],
+  "until": null
+}
